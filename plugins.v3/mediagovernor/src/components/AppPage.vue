@@ -1,6 +1,7 @@
 <script setup>
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { unwrapMoviePilotResponse } from '../lib/moviepilot-response.js'
+import { layerLabel, mappingCounts } from '../lib/adjudication-view.js'
 
 const props = defineProps({ api: { type: Object, default: () => ({}) } })
 const snapshot = ref({ status: { job: { status: 'idle', phase: 'IDLE', total: 0, done: 0, current: '尚未检查', error: '' }, counts: {}, objects: 0 }, problems: [], confirmations: [], errors: [] })
@@ -257,7 +258,7 @@ onBeforeUnmount(() => { window.clearInterval(timer); refreshRevision++; detailRe
   <main class="governor-shell">
     <section class="hero">
       <div>
-        <p class="eyebrow">MediaGovernor 5.1.5 · 只读试用候选</p>
+        <p class="eyebrow">MediaGovernor 5.1.6 · 只读试用候选</p>
         <p v-if="readOnly" class="notice">只读模式：可以检查、确认身份和查看预览，不会执行媒体修复。</p>
         <h1>检查现在，找到真实问题</h1>
         <p class="lead">逐作品比较原文件、当前硬链接和 MoviePilot 应有结果。已经完成的结果会立即保存，关掉页面也不会中断。</p>
@@ -346,6 +347,17 @@ onBeforeUnmount(() => { window.clearInterval(timer); refreshRevision++; detailRe
         </div>
 
         <p v-if="selected.relations?.stale" class="warning">关系记录需要重新核验，本轮尚不能据此确认文件关联。</p>
+        <section v-if="selected.adjudication?.schema_version" aria-label="独立证据状态">
+          <h3>各层事实分别保留</h3>
+          <p class="notice">身份：{{ layerLabel(selected.adjudication.identity?.decision) }}；季集：{{ layerLabel(selected.adjudication.mapping?.status) }}；物理关系：{{ layerLabel(selected.adjudication.physical?.status) }}；当前策略：{{ layerLabel(selected.adjudication.policy?.status) }}。</p>
+          <p v-if="selected.adjudication.stale" class="warning">这份分层记录的版本或源范围已经变化，需要重新核验，不能当作当前结论。</p>
+          <p v-for="candidate in selected.supported_candidates || []" :key="candidate.key" class="notice">已有证据支持：{{ candidate.identity?.title || candidate.key }}。支持结果不会因其他层未知而消失，也不等于已经允许修复。</p>
+          <p v-if="selected.adjudication.identity?.unknown_competitors?.length" class="warning">仍有 {{ selected.adjudication.identity.unknown_competitors.length }} 个相关未知竞争候选；已支持身份保留，暂不自动选中。</p>
+          <p v-if="selected.adjudication.identity?.coverage?.details_pending" class="warning">候选详情尚有 {{ selected.adjudication.identity.coverage.details_pending }} 项未查完；这不是没有匹配。</p>
+          <p class="notice">已证实同对象 {{ selected.adjudication.physical?.same_object_pairs || 0 }} 对，其中独立硬链接已核 {{ selected.adjudication.physical?.verified_pairs || 0 }} 对。公开接口不能区分软链接或路径别名时，不扩大结论。</p>
+          <p v-if="selected.adjudication.mapping?.per_file?.length" class="notice">逐文件季集：已核 {{ mappingCounts(selected.adjudication.mapping).complete }} 项，冲突 {{ mappingCounts(selected.adjudication.mapping).conflict }} 项，待查 {{ mappingCounts(selected.adjudication.mapping).pending }} 项，不适用 {{ mappingCounts(selected.adjudication.mapping).notApplicable }} 项。一项冲突不撤回其他文件的结果。</p>
+          <p v-if="selected.query_extraction?.status !== 'not_requested'" class="notice">AI 搜索词提取：{{ ({ queries: '已提取搜索词，不代表数据库验证通过', empty: '无可提取线索', unsupported: '公开能力不支持', timeout: '已超时', error: '调用错误', format_error: '输出格式或片段不合规', authentication_error: '密钥认证失败', permission_error: '没有访问权限', rate_limited: '服务商限流', request_rejected: '协议或参数被拒绝', endpoint_or_model_unavailable: '接口或模型不存在', network_error: '网络连接失败', budget_deferred: '本轮预算用完，尚未尝试' })[selected.query_extraction?.status] || '尚未请求' }}。模型只提供搜索线索，不决定身份。</p>
+        </section>
         <p v-if="selected.identity_state === 'verified'" class="notice">数据库核验时间：{{ selected.identity_audit?.checked_at || '未知' }}。缓存绑定当前源指纹与核验策略，最长复用 24 小时；文件变化或核验失效后会重新检查。</p>
         <p v-if="selected.digest?.episode_mapping_review" class="warning">作品身份与季集映射分开核验：存在推断集号，官方预览映射状态为 {{ selected.preview?.mapping?.status || '尚未核对' }}；身份通过不代表集号已通过。</p>
         <details v-if="selected.identity_audit?.detail_comparisons?.length">

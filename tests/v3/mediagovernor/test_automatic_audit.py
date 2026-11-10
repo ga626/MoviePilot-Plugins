@@ -168,10 +168,14 @@ def test_first_season_year_distinguishes_same_title_without_choosing_first_candi
     # 第一项为错年份；按源年份和季年份排除，不凭原生/历史投票。
     identity = {"title": "Cyberpunk Edgerunners", "year": "2022", "media_type": "tv", "media_source": "themoviedb", "media_id": "105248"}
     adapter.search = lambda _: [{**identity, "year": "2023", "media_id": "999"}, identity]
+    def details(value):
+        adapter.detail_calls.append(value)
+        return {**adapter.database, "media_id": value["media_id"], "year": value["year"], "season_years": {1: value["year"]}}
+    adapter.media_info = details
     service = G.GovernorService(tmp_path / "state", adapter)
     state, _, candidates, _ = service._resolve_identity(obj, [])
     assert state == "verified" and len(candidates) == 2
-    assert [row["media_id"] for row in adapter.detail_calls] == ["105248"]
+    assert {row["media_id"] for row in adapter.detail_calls} == {"105248", "999"}  # 季年份由详情核验，不用首播年预过滤。
 
 
 def test_later_season_same_title_remains_ambiguous_not_filtered_by_premiere_year(tmp_path):

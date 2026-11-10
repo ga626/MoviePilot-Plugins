@@ -139,7 +139,7 @@ def test_one_job_finishes_all_relation_pages_automatically(tmp_path, monkeypatch
     assert len([row for row in receipt["pairs"] if row["status"] == "verified"]) == 9
 
 
-def test_local_stat_index_reduces_same_size_candidates_without_losing_link(tmp_path):
+def test_absent_public_inode_index_uses_size_candidates_without_private_stat(tmp_path):
     service, adapter, source, wrong = tree_service(tmp_path)
     adapter.physical_key = G.MoviePilotAdapter.physical_key
     for i in range(25):
@@ -148,7 +148,8 @@ def test_local_stat_index_reduces_same_size_candidates_without_losing_link(tmp_p
     obj = service.ledger.one("SELECT id FROM objects")
     receipt = service.detail(obj["id"])["relations"]
     assert receipt["coverage"]["library_file_count"] == 26
-    assert len(receipt["pairs"]) == 1 and receipt["pairs"][0]["status"] == "verified"
+    assert len(receipt["pairs"]) == 26
+    assert sum(row["status"] == "verified" for row in receipt["pairs"]) == 1
 
 
 def test_stat_accelerator_failure_falls_back_without_losing_actual_link(tmp_path):
