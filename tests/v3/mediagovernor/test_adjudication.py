@@ -48,6 +48,32 @@ def test_budget_retains_supported_and_unchecked(tmp_path):
     assert decision["supported_candidates"]
 
 
+@pytest.mark.parametrize("case", ["verified", "detail_conflict", "partial", "different_ids"])
+def test_explicit_source_id_uses_provider_detail_without_name_search(tmp_path, case):
+    multi = case in {"partial", "different_ids"}
+    adapter, obj, _, _, original = audit_fixture(tmp_path, series=multi)
+    first = obj["entries"][0]
+    first["name"] = Path(first["path"]).stem + f" {{tmdb-{original['media_id']}}}.mkv"
+    if case == "different_ids":
+        second = obj["entries"][1]
+        second["name"] = Path(second["path"]).stem + " {tmdb-867}.mkv"
+    if case == "detail_conflict":
+        adapter.database["media_id"] = "867"
+    service = G.GovernorService(tmp_path / "state", adapter)
+    identity, _, reason = service._verify_source_identity(obj, None)
+    assert adapter.search_calls == []
+    assert not service._query_packet(obj)["eligible"]
+    if case == "verified":
+        assert not reason and identity["media_id"] == original["media_id"]
+        assert len(adapter.detail_calls) == 1
+    elif case == "detail_conflict":
+        assert not identity and reason == "database_detail_conflict"
+        assert len(adapter.detail_calls) == 1
+    else:
+        assert not identity and reason == "source_identifier_ambiguous"
+        assert not adapter.detail_calls
+
+
 def test_mapping_unknown_does_not_revoke_identity_or_relations(tmp_path):
     adapter, obj, inv, _, _ = audit_fixture(tmp_path, series=True)
     adapter.preview_value["items"][0]["target"] = adapter.preview_value["items"][0]["target"].replace("S01E01", "S02E01")
@@ -60,6 +86,21 @@ def test_mapping_unknown_does_not_revoke_identity_or_relations(tmp_path):
     rows = detail["adjudication"]["mapping"]["per_file"]
     assert sum(row["status"] == "complete" for row in rows) == 9
     assert sum(row["status"] == "conflict" for row in rows) == 1
+    placement = detail["adjudication"]["placement"]["files"]
+    assert sum(row["status"] == "expected_associated" for row in placement) == 9
+    assert sum(row["status"] == "mapping_pending" for row in placement) == 1
+
+
+def test_one_empty_official_target_does_not_erase_other_entries(tmp_path):
+    adapter, obj, inv, _, _ = audit_fixture(tmp_path, series=True)
+    adapter.preview_value["items"][0]["target"] = ""
+    service = G.GovernorService(tmp_path / "state", adapter)
+    result = run_scan(service, inv)
+    assert not result["normal"] and not result["problems"]
+    assert "preview_unresolved" in {row["kind"] for row in result["errors"]}
+    files = service.detail(obj["id"])["adjudication"]["placement"]["files"]
+    assert sum(row["status"] == "expected_associated" for row in files) == 9
+    assert sum(row["status"] == "not_checked" for row in files) == 1
 
 
 @pytest.mark.parametrize("field,value", [("job_id", "older-job"), ("basis", "older-source"), ("schema_version", "old-revision")])
