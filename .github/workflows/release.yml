@@ -60,6 +60,12 @@ jobs:
               plugin_version="${entry##*|}"
               plugin_id_lc="$(echo "$plugin_id" | tr '[:upper:]' '[:lower:]')"
 
+              # Market release=true enables ZIP discovery, not public promotion.
+              if [ "$pkg_file:$plugin_id_lc" = "package.v3.json:mediagovernor" ]; then
+                echo "MediaGovernor v$plugin_version requires explicit same-artifact promotion; skipping automatic release."
+                continue
+              fi
+
               if ! plugin_dir="$(bash .github/scripts/select_plugin_release_dir.sh "$pkg_file" "$plugin_id_lc")"; then
                 echo "Missing plugin directory for $plugin_id in $pkg_file" >&2
                 exit 1
