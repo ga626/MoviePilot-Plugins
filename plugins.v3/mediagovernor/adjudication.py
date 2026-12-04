@@ -5,7 +5,7 @@ import re
 import unicodedata
 from typing import Any, NamedTuple
 
-REVISION = "independent-evidence-v1"
+REVISION = "independent-evidence-v2-placement"
 QUERY_REVISION = "source-span-query-v1"
 MAPPING_KEYS = ("season", "episode_group", "epformat", "offset")
 
@@ -73,9 +73,17 @@ def adjudicate_identity(supported, evaluations, *, pending=(), truncated=False):
                          "details_pending": len(pending), "truncated": truncated}}
 
 
+def associated(pair):
+    """只读位置证据；绝不把 same_object 投影成可写入的 verified。"""
+    return pair.get("status") == "verified" or (
+        pair.get("status") == "unproven" and pair.get("same_object") is True and pair.get("present") is True
+    )
+
+
 def physical_state(receipt):
     coverage = receipt.get("coverage", {})
-    statuses = [pair.get("status") for pair in receipt.get("pairs", [])]
+    pairs = receipt.get("pairs", [])
+    statuses = ["associated" if associated(pair) else pair.get("status") for pair in pairs]
     reasons = []
     if coverage.get("pending_pairs") or not coverage.get("candidate_discovery_complete", True):
         reasons.append("physical_not_checked_completely")
@@ -89,9 +97,13 @@ def physical_state(receipt):
         reasons.append("physical_stale")
     status = "partial" if reasons else "complete" if statuses else "not_checked"
     return {"status": status, "reason_codes": reasons, "coverage": coverage,
-            "verified_pairs": sum(value == "verified" for value in statuses),
-            "same_object_pairs": sum(pair.get("same_object") is True or pair.get("status") == "verified" for pair in receipt.get("pairs", [])),
+            "verified_pairs": sum(pair.get("status") == "verified" for pair in pairs),
+            "same_object_pairs": sum(associated(pair) for pair in pairs),
+            "link_type_unverified_pairs": sum(associated(pair) and pair.get("status") != "verified" for pair in pairs),
             "missing_pairs": sum(value == "missing" for value in statuses),
+            "expected_associated": receipt.get("facts", {}).get("expected_associated", 0),
+            "expected_missing": receipt.get("facts", {}).get("expected_missing", 0),
+            "other_associated": receipt.get("facts", {}).get("other_associated", 0),
             "source_fp": receipt.get("source_fp"), "scope": coverage.get("scope", "known_candidates"),
             "exhaustive": False}
 

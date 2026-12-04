@@ -1,5 +1,7 @@
 """跨层不变量、公开能力边界与AI零网络回放；不是NAS验收。"""
 from copy import deepcopy
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -89,6 +91,151 @@ def test_unknown_empty_storage_response_never_becomes_missing(tmp_path):
     result = run_scan(service, inv)
     assert not result["problems"]
     assert service.detail(obj["id"])["adjudication"]["physical"]["missing_pairs"] == 0
+
+
+def storage_contract_fixture(tmp_path, *, strict_receipt=True, linked=True):
+    adapter, obj, inv, targets, identity = audit_fixture(tmp_path, linked=linked)
+    production = G.MoviePilotAdapter()
+
+    def strict(storage, path):
+        try:
+            info = path.stat()
+        except FileNotFoundError:
+            return None
+        return {"path": str(path), "storage": storage, "type": "dir" if path.is_dir() else "file",
+                "size": info.st_size, "fileid": f"{info.st_dev}:{info.st_ino}"}
+
+    chain = SimpleNamespace(get_file_item_strict=strict)
+    production._loaded = {"storage": chain, "strict_receipt": strict_receipt}
+    adapter.get_item = production.get_item
+    adapter.relationship = production.relationship
+    adapter.physical_key = production.physical_key
+    adapter.supports_exact_absence = production.supports_exact_absence
+    adapter.absence_is_authoritative = False
+    obj["entries"] = [strict("local", Path(row["path"])) for row in obj["entries"]]
+    return adapter, production, chain, obj, inv, targets, identity
+
+
+@pytest.mark.parametrize("case", ["strict", "legacy", "unmounted", "io_error"])
+def test_precise_absence_is_scoped_and_never_an_execution_claim(tmp_path, case):
+    adapter, _, chain, obj, inv, targets, _ = storage_contract_fixture(
+        tmp_path, strict_receipt=case != "legacy", linked=False)
+    if case == "unmounted":
+        targets[0].parent.rmdir()
+    elif case == "io_error":
+        original = chain.get_file_item_strict
+
+        def failed(storage, path):
+            if path == targets[0]:
+                raise OSError("temporarily unavailable")
+            return original(storage, path)
+
+        chain.get_file_item_strict = failed
+
+    service = G.GovernorService(tmp_path / "state", adapter)
+    result = run_scan(service, inv)
+    assert not result["problems"] and not result["normal"]
+    pair = service.detail(obj["id"])["relations"]["pairs"][0]
+    assert pair["status"] == {"strict": "missing", "legacy": "unproven", "unmounted": "unproven", "io_error": "read_error"}[case]
+    assert ("expected_target_missing" in {row["kind"] for row in result["confirmations"]}) == (case == "strict")
+    assert not adapter.rebuild_calls
+
+
+def test_readonly_placement_uses_public_id_but_does_not_approve_cleanup(tmp_path):
+    adapter, production, _, obj, inv, targets, _ = storage_contract_fixture(tmp_path)
+    service = G.GovernorService(tmp_path / "state", adapter)
+    result = run_scan(service, inv)
+    assert len(result["normal"]) == 1 and not result["problems"] and not result["confirmations"]
+    assert "独立硬链接类型未证实" in result["normal"][0]["reason"]
+    detail = service.detail(obj["id"])
+    physical = detail["adjudication"]["physical"]
+    assert physical["expected_associated"] == physical["link_type_unverified_pairs"] == 1
+    assert physical["verified_pairs"] == 0 and not detail["adjudication"]["eligibility"]["repair_allowed"]
+    pair = detail["relations"]["pairs"][0]
+    assert pair["method"] == "local_fileitem_id" and pair["status"] == "unproven"
+    assert not production.physical_key({**obj["entries"][0], "storage": "smb#other"})
+    targets[0].unlink()
+    targets[0].write_bytes(b"video fixture 1")
+    unrelated = run_scan(service, inv)
+    assert not unrelated["normal"]
+    assert service.detail(obj["id"])["adjudication"]["physical"]["same_object_pairs"] == 0
+
+
+def test_official_id_finds_other_location_without_promoting_link_type(tmp_path):
+    adapter, _, _, obj, inv, targets, _ = storage_contract_fixture(tmp_path, linked=False)
+    wrong_root = tmp_path / "library" / "tv"
+    wrong_root.mkdir()
+    wrong = wrong_root / targets[0].name
+    wrong.hardlink_to(Path(obj["entries"][0]["path"]))
+    unrelated = wrong_root / "same-size.mkv"
+    unrelated.write_bytes(wrong.read_bytes())
+    inv.library_roots.append({"path": str(wrong_root), "storage": "local", "name": "电视剧", "media_type": "tv"})
+    service = G.GovernorService(tmp_path / "state", adapter)
+    snapshot = "fresh-local-listing"
+    service.ledger.index_library_rows(snapshot, [
+        {**item, "_physical_key": adapter.physical_key(item)}
+        for item in (adapter.get_item("local", str(wrong)), adapter.get_item("local", str(unrelated)))
+    ])
+    inv.library = {"id": snapshot, "complete": True, "file_count": 2, "fingerprint": snapshot}
+    result = run_scan(service, inv)
+    assert [row["kind"] for row in result["problems"]] == ["false_success"]
+    detail = service.detail(obj["id"])
+    assert {Path(pair["target"]["path"]).parent.name for pair in detail["relations"]["pairs"]} == {"movie", "tv"}
+    assert len(detail["relations"]["pairs"]) == 2
+    physical = detail["adjudication"]["physical"]
+    assert physical["expected_missing"] == physical["other_associated"] == 1
+    assert physical["verified_pairs"] == 0 and not detail["adjudication"]["eligibility"]["repair_allowed"]
+
+
+def test_host_upgrade_recomputes_preview_without_discarding_identity(tmp_path):
+    adapter, obj, inv, _, _ = audit_fixture(tmp_path)
+    version = ["v3.0.0"]
+    adapter.host_version = lambda: version[0]
+    service = G.GovernorService(tmp_path / "state", adapter)
+    assert run_scan(service, inv)["normal"]
+    assert run_scan(service, inv)["normal"]
+    assert adapter.preview_calls == 1
+    version[0] = "v3.3.0"
+    assert run_scan(service, inv)["normal"]
+    assert adapter.preview_calls == 2
+    assert len(adapter.search_calls) == 1
+    assert service.detail(obj["id"])["identity_state"] == "verified"
+
+
+@pytest.mark.parametrize("root_available", [True, False])
+def test_empty_listing_is_not_coverage_without_reading_directory_back(tmp_path, root_available):
+    _, production, chain, _, _, _, _ = storage_contract_fixture(tmp_path)
+    root = tmp_path / "empty"
+    if root_available:
+        root.mkdir()
+    production._loaded["FileItem"] = SimpleNamespace
+    chain.list_files = lambda _: []
+    request = {"path": str(root), "storage": "local", "type": "dir"}
+    if root_available:
+        assert production.list_dir(request) == []
+    else:
+        with pytest.raises(RuntimeError, match="目录状态未证实"):
+            production.list_dir(request)
+
+
+@pytest.mark.parametrize("case", ["strict", "legacy", "root_unavailable"])
+def test_selected_read_only_check_keeps_existing_record_on_ambiguous_source_absence(tmp_path, case):
+    adapter, _, chain, obj, inv, _, _ = storage_contract_fixture(tmp_path, strict_receipt=case != "legacy")
+    source = Path(obj["root"]["path"])
+    adapter.directories = lambda kind: ([{"path": str(source.parent), "storage": "local"}]
+                                       if kind == "download" else inv.library_roots)
+    service = G.GovernorService(tmp_path / "state", adapter)
+    assert run_scan(service, inv)["normal"]
+    original = chain.get_file_item_strict
+    absent = {source, source.parent} if case == "root_unavailable" else {source}
+    chain.get_file_item_strict = lambda storage, path: None if path in absent else original(storage, path)
+    job = service.ledger.begin_job("incremental")
+    if case == "strict":
+        assert not service._discover_selected(job, [obj["id"]]).objects
+    else:
+        with pytest.raises(ValueError, match="不存在|不可读"):
+            service._discover_selected(job, [obj["id"]])
+    assert service.detail(obj["id"])["identity_state"] == "verified"
 
 
 @pytest.mark.parametrize("name", ["1924.S01E01.mkv", "1984.1080p.mkv", "2001.1968.BluRay.mkv"])

@@ -22,7 +22,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
-from .adjudication import (REVISION, IdentityResolution, QueryResults, adjudicate_identity, build_snapshot,
+from .adjudication import (REVISION, IdentityResolution, QueryResults, adjudicate_identity, associated, build_snapshot,
                            evaluate_candidate, extraction_packet, physical_state, split_identity,
                            validate_queries, query_error_kind)
 
@@ -38,7 +38,7 @@ MAX_RELATION_CHECKS_PER_OBJECT = 512
 MAX_CANDIDATE_PAGE = 128
 MAX_TREE_NODES = 100000
 MAX_AI_BATCHES_PER_JOB = 8
-PREVIEW_REVISION = "exact-file-reconciliation-v6-per-file"
+PREVIEW_REVISION = "exact-file-reconciliation-v7-host-contract"
 CANDIDATE_RETRY_SECONDS = 3600
 IDENTITY_AUDIT_REVISION = "source-database-v5-independent"
 MAX_IDENTITY_CANDIDATES = 64
@@ -623,6 +623,7 @@ def observed_size(item: dict[str, Any]) -> int | None:
 
 ISSUE_LABELS = {
     "native_failure": "当前官方预期入口缺失（不代表历史执行失败）",
+    "expected_target_missing": "官方预期入口缺失（未断言全库未整理）",
     "category_error": "目录分类错误",
     "identity_error": "作品对应错误",
     "episode_error": "季集对应错误",
@@ -902,11 +903,26 @@ class MoviePilotAdapter:
             from app.chain.media import MediaChain
             from app.chain.storage import StorageChain
             from app.chain.transfer import TransferChain
+            from app.schemas import file as file_schema
             from app.schemas.file import FileItem
             from app.schemas.types import MediaSource, MediaType
             from app.sdk.queries import list_transfer_history
-            self._loaded = {"dirs": DirectoryHelper(), "media": MediaChain(), "storage": StorageChain(), "transfer": TransferChain(), "FileItem": FileItem, "MediaSource": MediaSource, "MediaType": MediaType, "histories": list_transfer_history}
+            self._loaded = {"dirs": DirectoryHelper(), "media": MediaChain(), "storage": StorageChain(), "transfer": TransferChain(), "FileItem": FileItem, "MediaSource": MediaSource, "MediaType": MediaType, "histories": list_transfer_history,
+                            "strict_receipt": getattr(file_schema, "FileItemQueryResult", None) is not None}
         return self._loaded
+
+    @staticmethod
+    def host_version() -> str:
+        try:
+            from version import APP_VERSION
+        except ImportError:
+            return "unknown"
+        return str(APP_VERSION)
+
+    def supports_exact_absence(self, storage: str) -> bool:
+        ports = self._ports()
+        return (storage == "local" and bool(ports.get("strict_receipt")) and
+                callable(getattr(ports["storage"], "get_file_item_strict", None)))
 
     @staticmethod
     def _directory(value: Any, kind: str) -> dict[str, Any]:
@@ -938,11 +954,25 @@ class MoviePilotAdapter:
         rows = ports["storage"].list_files(fileitem)
         if rows is None:
             raise RuntimeError("存储接口没有返回目录清单，不能当作空目录")
+        if not rows:
+            current = self.get_item(fileitem.storage, fileitem.path)
+            if not current or current.get("type") != "dir":
+                raise RuntimeError("目录状态未证实，不能将空清单计入覆盖")
         return [model_dict(row) for row in rows]
 
     def get_item(self, storage: str, path: str) -> dict[str, Any] | None:
-        value = self._ports()["storage"].get_file_item_strict(storage=storage or "local", path=Path(path))
-        return model_dict(value) if value else None
+        chain = self._ports()["storage"]
+        query = getattr(chain, "get_file_item_strict", None)
+        if not callable(query):
+            raise RuntimeError("宿主没有公开严格文件查询")
+        value = query(storage=storage or "local", path=Path(path))
+        if value is None:
+            return None
+        item = model_dict(value)
+        if (item.get("type") not in {"file", "dir"} or str(item.get("storage") or "") != (storage or "local")
+                or normal_path(item.get("path")) != normal_path(path)):
+            raise ValueError("文件查询回执与请求的存储、路径或类型不符")
+        return item
 
     def preview_configuration(self) -> dict[str, Any]:
         from app.sdk.config import settings
@@ -971,18 +1001,25 @@ class MoviePilotAdapter:
             current_target = self.get_item(target["storage"], target["path"])
             if not current_source or not current_target or any(row.get("type") != "file" for row in (current_source, current_target)):
                 return {"status": "unproven", "reason": "当前引用不再是两个可读取文件"}
-            same_object = SystemUtils.is_hardlink(source_path, target_path)
+            source_key, target_key = self.physical_key(current_source), self.physical_key(current_target)
+            if source_key and target_key:
+                same_object, method = source_key == target_key, "local_fileitem_id"
+            else:
+                same_object, method = SystemUtils.is_hardlink(source_path, target_path), "app.sdk.utilities.SystemUtils.is_hardlink"
         except Exception:  # noqa: BLE001 - 不把读取异常升级成不同对象
             return {"status": "unproven", "reason": "逐对读取失败，关系未证实"}
         return {
             "status": "unproven", "same_object": same_object is True, "link_kind": "unsupported",
-            "method": "app.sdk.utilities.SystemUtils.is_hardlink",
+            "method": method,
             "reason": "公开接口证实同对象，但没有排除软链接/路径别名的合同，不能声称独立硬链接" if same_object is True else "接口未证实关系，包含对象不同或读取失败的可能",
         }
 
-    @staticmethod
-    def physical_key(item: dict[str, Any]) -> str | None:
-        """当前公开FileItem没有inode索引；不从容器文件系统补能力。"""
+    def physical_key(self, item: dict[str, Any]) -> str | None:
+        """只解释 3.3.0 公开本地文件条目的 ID，不解释其他存储的同名字段。"""
+        file_id = item.get("fileid")
+        if (item.get("type") == "file" and item.get("storage") == "local" and isinstance(file_id, str)
+                and re.fullmatch(r"\d+:[1-9]\d*", file_id) and self.supports_exact_absence("local")):
+            return file_id
         return None
 
     def histories(self) -> list[dict[str, Any]]:
@@ -1354,6 +1391,14 @@ class GovernorService:
     def mark_dirty(self, _event: Any = None) -> None:
         self.ledger.execute("UPDATE objects SET dirty=1")
 
+    def _host_contract(self) -> str:
+        version = getattr(self.adapter, "host_version", None)
+        return version() if callable(version) else "unspecified_adapter"
+
+    def _exact_absence_supported(self, storage: str) -> bool:
+        supports_exact = getattr(self.adapter, "supports_exact_absence", None)
+        return callable(supports_exact) and supports_exact(storage)
+
     def _iter_tree(self, job_id: str, root: dict[str, Any], errors: list[dict[str, str]], max_nodes: int = MAX_TREE_NODES):
         if root.get("type") == "file":
             yield root
@@ -1437,6 +1482,7 @@ class GovernorService:
             flush(batch)
         count = self.ledger.one("SELECT COUNT(*) AS count FROM library_files WHERE snapshot=?", (snapshot,))["count"]
         result = {"id": snapshot, "complete": not errors, "file_count": count, "fingerprint": self.ledger.library_fingerprint(snapshot), "errors": errors,
+                  "host_contract": self._host_contract(),
                   "physical_index_failures": physical_failures}
         self.ledger.save_observation("__library__", "inventory", not errors, result["fingerprint"], result)
         # 只回收自己的派生索引，不碰对象、人工决定或原始媒体。
@@ -1540,11 +1586,18 @@ class GovernorService:
             roots[(str(root.get("storage") or "local"), normal_path(root.get("path")))] = root
         memberships = {row["file_id"]: row for row in self.ledger.query("SELECT * FROM memberships")}
         for (storage, path), old_root in roots.items():
-            if not any(str(row.get("storage") or "local") == storage and under(path, row.get("path")) for row in downloads):
+            matching_downloads = [row for row in downloads if str(row.get("storage") or "local") == storage and under(path, row.get("path"))]
+            if not matching_downloads:
                 raise ValueError("源容器已不在受管下载目录中，请先检查现在")
             top = self._readonly_call(job_id, "源容器读取", self.adapter.get_item, storage, path)
             if top is None:
-                # get_file_item_strict 的 None 是已证不存在，不是目录读取失败。
+                if self._exact_absence_supported(storage):
+                    root = max(matching_downloads, key=lambda row: len(normal_path(row.get("path"))))
+                    available = self._readonly_call(job_id, "下载根读回", self.adapter.get_item, storage, root["path"])
+                    if not available or available.get("type") != "dir":
+                        raise ValueError("下载根不可读，保留旧记录，未确认源文件已删除")
+                elif not getattr(self.adapter, "absence_is_authoritative", False):
+                    raise ValueError("当前接口不能确认源容器不存在，请先检查现在")
                 continue
             entries = self._walk(job_id, top, errors)
             partitions = partition_entries(top, entries, [])
@@ -1583,6 +1636,8 @@ class GovernorService:
                         histories.extend(json.loads(source["payload_json"]).get("histories") or [])
         indexed = self.ledger.one("SELECT payload_json FROM observations WHERE object_id='__library__' AND kind='inventory'")
         library = json.loads(indexed["payload_json"]) if indexed else {}
+        if library and library.get("host_contract") != self._host_contract():
+            library = {}
         # 仍可核验具体目标，但不能用缓存证明“没有其他入口”。
         library = {**library, "complete": False, "cached": True}
         return Inventory(objects, libraries, histories, errors, library)
@@ -2003,11 +2058,15 @@ class GovernorService:
         candidates: dict[str, dict[str, Any]] = {}
         old_pairs = previous.get("pairs") or []
         old_by_id = {row["id"]: row for row in old_pairs if row.get("id")}
-        same_run = bool(job_id and previous.get("_job_id") == job_id and previous.get("source_fp") == obj.get("fingerprint"))
+        host_contract = self._host_contract()
+        same_run = bool(job_id and previous.get("_job_id") == job_id and previous.get("source_fp") == obj.get("fingerprint")
+                        and previous.get("host_contract") == host_contract)
         library = inventory.library
         previous_discovery = previous.get("discovery") or {}
-        same_index = previous_discovery.get("fingerprint") == library.get("fingerprint") and previous.get("source_fp") == obj.get("fingerprint")
-        discovery = {"fingerprint": library.get("fingerprint"), "sources": {}}
+        same_index = (previous.get("host_contract") == host_contract and previous_discovery.get("revision") == REVISION and
+                      previous_discovery.get("fingerprint") == library.get("fingerprint") and
+                      previous.get("source_fp") == obj.get("fingerprint"))
+        discovery = {"revision": REVISION, "fingerprint": library.get("fingerprint"), "sources": {}}
         remaining = 0
         unsupported = [row for row in obj.get("entries") or [] if row.get("type") != "file"]
         source_items = {normal_path(row.get("path")): row for row in obj.get("entries") or [] if row.get("path") and row.get("type") == "file"}
@@ -2035,8 +2094,12 @@ class GovernorService:
                             library["physical_index_failures"] = int(library.get("physical_index_failures") or 0) + 1
                     suffix_params: tuple[Any, ...] = ()
                     if physical:
-                        clauses += " AND (physical_key=? OR physical_key IS NULL)"
+                        clauses += " AND (physical_key=? OR (physical_key IS NULL"
                         suffix_params = (physical,)
+                        if size is not None:
+                            clauses += " AND (size=? OR size IS NULL)"
+                            suffix_params += (size,)
+                        clauses += "))"
                     elif size is not None:
                         clauses += " AND (size=? OR size IS NULL)"
                         suffix_params = (size,)
@@ -2063,13 +2126,22 @@ class GovernorService:
 
         def probe(pair):
             target = pair["target"]
-            if not any(str(root.get("storage") or "local") == target["storage"] and under(target["path"], root.get("path")) for root in inventory.library_roots):
+            roots = [root for root in inventory.library_roots if str(root.get("storage") or "local") == target["storage"] and under(target["path"], root.get("path"))]
+            if not roots:
                 return {"status": "unsupported", "present": None, "reason": "候选不在当前受管媒体库范围内"}
             target_item = self.adapter.get_item(target["storage"], target["path"])
             if not target_item:
-                if not getattr(self.adapter, "absence_is_authoritative", False):
+                exact = self._exact_absence_supported(target["storage"])
+                if not exact and not getattr(self.adapter, "absence_is_authoritative", False):
                     return {"status": "unproven", "present": None, "reason": "公开接口空值未区分不存在和读取失败"}
                 source = pair["source"]
+                if exact:
+                    root = max(roots, key=lambda value: len(normal_path(value.get("path"))))
+                    root_item = self.adapter.get_item(target["storage"], root["path"])
+                    source_item = self.adapter.get_item(source["storage"], source["path"])
+                    if not root_item or root_item.get("type") != "dir" or not source_item or source_item.get("type") != "file":
+                        return {"status": "unproven", "present": None, "reason": "源文件或目标所属媒体库根不可读，不能确认入口缺失"}
+                    return {"status": "missing", "present": False, "absence_scope": "exact_target"}
                 if not self.adapter.get_item(source["storage"], source["path"]):
                     return {"status": "unproven", "present": False, "reason": "源文件当前不可见，不能用旧历史断言整理失败"}
                 return {"status": "missing", "present": False}
@@ -2101,8 +2173,9 @@ class GovernorService:
                 pair.update(result)
             pair["observed_at"] = utcnow()
         media_paths = {normal_path(row.get("path")) for row in source_items.values() if is_media_file(row)}
-        linked = {pair["source"]["path"] for pair in pairs if pair["status"] == "verified"} & media_paths
+        linked = {pair["source"]["path"] for pair in pairs if associated(pair)} & media_paths
         return {"pairs": pairs, "discovery": discovery, "source_fp": obj.get("fingerprint"), "_job_id": job_id,
+                "host_contract": host_contract,
                 "cursor_id": selected[-1]["id"] if selected else last_id, "coverage": {
             "scope": "library_candidates" if library else "known_candidates", "exhaustive": False,
             "enumeration_complete": bool(library.get("complete")), "candidate_discovery_complete": not remaining,
@@ -2112,7 +2185,7 @@ class GovernorService:
             "unsupported_source_count": len(unsupported),
             "unlinked_or_unproven_sources": len(media_paths - linked),
             "library_snapshot_cached": bool(library.get("cached")),
-            "unproven_pairs": sum(pair["status"] in {"unproven", "unsupported", "read_error"} for pair in pairs),
+            "unproven_pairs": sum(pair["status"] in {"unproven", "unsupported", "read_error"} and not associated(pair) for pair in pairs),
             "note": "依据当前库清单、必要大小条件及已有线索发现候选；未证实/待读不等于未关联；不声明跨存储或所有物理关系查全" if library else "仅已有候选，未取得当前媒体库枚举合同",
         }}
 
@@ -2170,6 +2243,7 @@ class GovernorService:
         false_kinds: list[str] = []
         manual_changes = 0
         native_missing = 0
+        exact_missing = 0
         rule_changes = 0
         path_deviations = 0
         comparisons: list[dict[str, Any]] = []
@@ -2187,13 +2261,18 @@ class GovernorService:
             preview_category = policy.get("media_type") if policy.get("status") == "selected" else root_category(expected, preview.get("directory_rules") or inventory.library_roots, str(row.get("target_storage") or "local"))
             if intended_category != "unknown" and preview_category in {"movie", "tv"} and preview_category != intended_category:
                 return [{"kind": "preview_error", "reason": "MoviePilot 预览目录与已确认作品类型矛盾，已停止判定", "evidence": receipt}]
-            wrong = [pair for pair in pairs if pair["status"] == "verified" and (normal_path(pair["target"]["path"]), pair["target"]["storage"]) != (normal_path(expected), str(row.get("target_storage") or "local"))]
-            comparisons.append({"source": source, "expected": expected, "expected_relation": expected_pair["status"] if expected_pair else "pending", "known_targets": [pair["target"] for pair in pairs]})
+            wrong = [pair for pair in pairs if associated(pair) and (normal_path(pair["target"]["path"]), pair["target"]["storage"]) != (normal_path(expected), str(row.get("target_storage") or "local"))]
+            expected_related = bool(expected_pair and associated(expected_pair))
+            comparisons.append({"source": source, "expected": expected, "expected_relation": expected_pair["status"] if expected_pair else "pending",
+                                "expected_associated": expected_related, "known_targets": [pair["target"] for pair in pairs]})
             rule_changes_before = rule_changes
             if wrong:
                 prior = previous or {}
                 same_basis = prior.get("identity_key") == identity_key(identity) and prior.get("source_fp") == obj["fingerprint"]
-                rules_changed = bool(relation_observation and prior.get("rule_fp") and prior.get("rule_fp") != relation_observation.get("rule_fp") and same_basis)
+                rules_changed = bool(relation_observation and prior.get("rule_fp") and same_basis and (
+                    prior.get("rule_fp") != relation_observation.get("rule_fp") or
+                    prior.get("host_contract") != relation_observation.get("host_contract")
+                ))
                 old_expected = set(prior.get("_prior_expected") or []) | {pair["id"] for pair in prior.get("pairs") or [] if "expected" in pair.get("roles", [])}
                 known_drift = {pair["id"] for pair in prior.get("pairs") or [] if pair.get("rule_change")}
                 for pair in wrong:
@@ -2207,12 +2286,15 @@ class GovernorService:
                         else:
                             path_deviations += 1
             # 分别保留已证实的其他入口和当前预期缺失，不能据此推断历史执行。
+            if expected_related or rule_changes > rule_changes_before:
+                continue
             if not expected_pair or expected_pair["status"] in {"pending", "unsupported", "unproven", "read_error"}:
                 unproven += int(not expected_pair)
                 continue
-            if expected_pair["status"] == "verified" or rule_changes > rule_changes_before:
+            if expected_pair["status"] == "missing" and expected_pair.get("absence_scope") == "exact_target":
+                exact_missing += int(not wrong)
                 continue
-            elif current_history and bool(current_history.get("status")) and not wrong:
+            if current_history and bool(current_history.get("status")) and not wrong:
                 manual_changes += 1
             elif expected_pair["status"] == "missing" and wrong:
                 # 已证实另有入口时，不能把它说成“从未整理”；后续由
@@ -2226,6 +2308,9 @@ class GovernorService:
             labels = [ISSUE_LABELS[kind] for kind in dict.fromkeys(false_kinds)]
             findings.append({"kind": "false_success", "reason": "假成功：" + "、".join(labels), "evidence": {"issue_kinds": list(dict.fromkeys(false_kinds)), "comparisons": comparisons}})
         expected_missing = [row for row in comparisons if row["expected_relation"] == "missing"]
+        if exact_missing:
+            findings.append({"kind": "expected_target_missing", "reason": f"确认 {exact_missing} 个官方预期入口当前缺失；未据此断言全库未整理",
+                             "evidence": {"comparisons": comparisons, "scope": "exact_target", "past_execution": "unknown"}})
         if native_missing and not any(row["kind"] == "native_failure" for row in findings):
             findings.append({"kind": "native_failure", "reason": f"当前官方预期的 {native_missing} 个入口缺失，且没有发现已证实的其他入口；这只说明当前入口缺失，不代表过去原生执行失败", "evidence": {"comparisons": comparisons, "past_execution": "unknown", "fact": "expected_target_missing_not_historical_failure"}})
         if manual_changes:
@@ -2233,13 +2318,15 @@ class GovernorService:
         if unproven:
             findings.append({"kind": "relation_confirmation", "reason": f"{unproven} 个候选或文件关系尚未证实；只核对已知候选，未声明全库查全", "evidence": receipt})
         if rule_changes:
-            findings.append({"kind": "rule_change", "reason": f"整理规则已变化，{rule_changes} 个旧入口仍与源文件关联；请确认是否按新规则迁移", "evidence": receipt})
+            findings.append({"kind": "rule_change", "reason": f"整理规则或宿主版本已变化，{rule_changes} 个旧入口仍与源文件关联；请核对当前预览", "evidence": receipt})
         if path_deviations:
             findings.append({"kind": "path_deviation", "reason": f"{path_deviations} 个已关联入口与当前官方预览不同；尚不能证明作品身份放错", "evidence": receipt})
         if relation_observation is not None:
             relation_observation["expected_missing_count"] = len(expected_missing)
             relation_observation["historical_execution"] = "unknown"
             relation_observation["facts"] = {"expected_verified": sum(row["expected_relation"] == "verified" for row in comparisons),
+                "expected_associated": sum(row["expected_associated"] for row in comparisons),
+                "other_associated": sum(associated(pair) and "expected" not in pair["roles"] for pair in receipt["pairs"]),
                 "expected_missing": len(expected_missing), "other_verified": sum(pair["status"] == "verified" and "expected" not in pair["roles"] for pair in receipt["pairs"]),
                 "unverified_candidates": unproven, "policy": "selected" if all(row.get("directory_policy", {}).get("status") == "selected" for row in preview_items) else "unresolved"}
         return findings
@@ -2263,7 +2350,7 @@ class GovernorService:
             configuration = getattr(self.adapter, "preview_configuration", None)
             naming = self._readonly_call(job_id, "预览规则读取", configuration) if callable(configuration) else {}
             rule_fp = stable_id(config_fp, json_text(naming, sort_keys=True))
-            basis = stable_id(PREVIEW_REVISION, obj["fingerprint"], json_text(identity, sort_keys=True), rule_fp)
+            basis = stable_id(PREVIEW_REVISION, self._host_contract(), obj["fingerprint"], json_text(identity, sort_keys=True), rule_fp)
             cached = self.ledger.one("SELECT payload_json FROM observations WHERE object_id=? AND kind='preview'", (obj["id"],))
             cached_payload = json.loads(cached["payload_json"]) if cached else {}
             if preview_cache_usable(cached_payload, basis) and not force_preview:
@@ -2547,14 +2634,18 @@ class GovernorService:
         public = [{"id": row["id"], "object_id": row["object_id"], "title": row["label"], "kind": row["kind"], "reason": row["reason"],
                    "checked_at": row["updated_at"], "current_job": bool(job_id and checked.get(row["object_id"]) == job_id)} for row in rows]
         problems = [row for row in public if row["kind"] in {"native_failure", "false_success"}]
-        confirmations = [row for row in public if row["kind"] in {"identity_confirmation", "manual_change", "relation_confirmation", "mapping_confirmation", "rule_change", "path_deviation"}]
+        confirmations = [row for row in public if row["kind"] in {"identity_confirmation", "manual_change", "relation_confirmation", "mapping_confirmation", "rule_change", "path_deviation", "expected_target_missing"}]
         errors = [row for row in public if row["kind"] in {"read_error", "preview_error", "preview_unresolved"}]
         normal = []
         snapshots = {row["object_id"]: json.loads(row["payload_json"]) for row in self.ledger.query("SELECT object_id,payload_json FROM observations WHERE kind='adjudication_v1'")}
         for row in self.ledger.query("SELECT i.*,o.label,o.source_json FROM identities i JOIN objects o ON o.id=i.object_id JOIN observations r ON r.object_id=o.id AND r.kind='relations' AND r.complete=1 JOIN observations p ON p.object_id=o.id AND p.kind='preview' AND p.complete=1 WHERE o.status!='REMOVED' AND NOT EXISTS (SELECT 1 FROM findings f WHERE f.object_id=o.id AND f.status='open')"):
             verdict = snapshots.get(row["object_id"], {})
             if verdict.get("schema_version") == REVISION and verdict.get("basis") == json.loads(row["source_json"]).get("fingerprint") and verdict.get("job_id") == job_id and verdict.get("eligibility", {}).get("normal_allowed") and job_id and checked.get(row["object_id"]) == job_id and (user_confirmed(row) or row["state"] == "verified") and self._identity_cache_usable(row, json.loads(row["source_json"])):
-                normal.append({"object_id": row["object_id"], "title": row["label"], "reason": "本轮已完成官方预期入口与物理关系核对，未发现问题；不代表下载集数完整", "current_job": True})
+                physical = verdict.get("physical") or {}
+                reason = ("官方预期位置已证实指向源文件；独立硬链接类型未证实"
+                          if physical.get("link_type_unverified_pairs")
+                          else "本轮归档位置已核对；不代表下载集数完整或全库无其他入口")
+                normal.append({"object_id": row["object_id"], "title": row["label"], "reason": reason, "current_job": True})
         indexed = self.ledger.one("SELECT payload_json FROM observations WHERE object_id='__library__' AND kind='inventory'")
         library = json.loads(indexed["payload_json"]) if indexed else {}
         note = ("已按当前媒体库清单发现候选" if library.get("complete") else "本轮媒体库未读取完整") + "；待读、未证实和路径差异均不是确定性故障" if library else "未取得当前媒体库枚举合同，仅核对已有候选"
