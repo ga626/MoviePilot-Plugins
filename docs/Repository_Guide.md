@@ -280,6 +280,7 @@ yarn dev
 
 - 任一 `package*.json` 发生变更时，工作流会触发
 - 只有索引条目中声明了 `"release": true` 的插件会参与自动打包
+- V3 MediaGovernor 例外：保留 `release=true` 供宿主查询 ZIP，自动任务不打包或公开；仅按授权提升已校验的同一候选包。
 - 工作流会按索引文件严格映射到 `plugins/`、`plugins.v2/` 或 `plugins.v3/` 查找目录
 - 自动发布分别读取 `package.json`、`package.v2.json` 和 `package.v3.json`；`v3` 兼容标记只影响插件在 V3 中的可用性，不改变历史版本的发布规则
 - Release Tag 格式为 `插件ID_v插件版本号`

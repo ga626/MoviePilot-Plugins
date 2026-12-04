@@ -28,7 +28,10 @@ GOLDENS = [
 
 
 def load_governor():
-    name = "mediagovernor_v5_governor"
+    package = types.ModuleType("mediagovernor_v5_test")
+    package.__path__ = [str(PLUGIN_DIR)]
+    sys.modules[package.__name__] = package
+    name = "mediagovernor_v5_test.governor"
     spec = importlib.util.spec_from_file_location(name, GOVERNOR)
     module = importlib.util.module_from_spec(spec)
     assert spec and spec.loader
@@ -64,6 +67,7 @@ def load_plugin_with_host_boundary():
 
 
 class FakeAdapter:
+    absence_is_authoritative = True
     def __init__(self):
         self.present: dict[str, dict] = {}
         self.preview_value: dict = {"summary": {"total": 0, "success": 0, "failed": 0}, "items": []}
@@ -126,10 +130,11 @@ def test_versions_api_and_frontend_contract_are_v5():
     package = json.loads((PLUGIN_DIR / "package.json").read_text(encoding="utf-8"))
     source = PLUGIN.read_text(encoding="utf-8")
     page = PAGE.read_text(encoding="utf-8")
-    assert manifest["version"] == package["version"] == "5.1.5"
-    assert next(iter(manifest["history"])) == "v5.1.5"
-    assert 'plugin_version = "5.1.5"' in source
-    assert 'return "vue", "dist/v5.1.5/assets"' in source
+    version = manifest["version"]
+    assert version == package["version"] == "5.1.7"
+    assert next(iter(manifest["history"])) == f"v{version}"
+    assert f'plugin_version = "{version}"' in source
+    assert f'return "vue", "dist/v{version}/assets"' in source
     for endpoint in ("/audit/start", "/audit/status", "/findings", "/objects/{object_id}", "/identity/confirm", "/repair/{object_id}"):
         assert endpoint in source
     for forbidden in ("storage/list", "transfer/manual", "bundle_analyze_batch", "experiment_run", "map_commit"):
@@ -141,7 +146,7 @@ def test_versions_api_and_frontend_contract_are_v5():
     assert "正在停止…" in page and "检查已停止" in page
     module = load_plugin_with_host_boundary()
     plugin = module.MediaGovernor(); plugin.init_plugin({"enabled": False})
-    assert plugin.get_render_mode() == ("vue", "dist/v5.1.5/assets")
+    assert plugin.get_render_mode() == ("vue", "dist/v5.1.7/assets")
     assert [row["path"] for row in plugin.get_api()] == ["/audit/start", "/audit/status", "/findings", "/objects/{object_id}", "/identity/confirm", "/identity/search", "/repair/{object_id}"]
     assert all(row["auth"] == "bear" for row in plugin.get_api())
 
@@ -177,7 +182,7 @@ def test_real_moviepilot_v3_runtime_constructs_initializes_and_stops_plugin():
         assert callable(list_transfer_history)
         plugin = mediagovernor.MediaGovernor()
         plugin.init_plugin({"enabled": False})
-        assert plugin.get_state() is False and plugin.get_render_mode() == ("vue", "dist/v5.1.5/assets")
+        assert plugin.get_state() is False and plugin.get_render_mode() == ("vue", "dist/v5.1.7/assets")
         plugin.stop_service()
     finally:
         configure_chain_runtime_context_provider(None)
@@ -270,29 +275,32 @@ def test_native_history_agreement_is_a_candidate_not_independent_confirmation(tm
     assert state == "candidate" and identity == {} and {row["media_id"] for row in candidates} == {"7", "8"}
 
 
-def test_async_only_llm_is_supported_and_limited_to_three_queries(monkeypatch):
+def test_async_llm_rejects_old_ungrounded_query_schema(monkeypatch):
     class Model:
         async def ainvoke(self, prompt):
             return types.SimpleNamespace(content='{"queries":[{"title":"A","year":"2024"},{"title":"B"},{"title":"C"},{"title":"D"}]}')
     class Helper:
-        get_llm = staticmethod(lambda streaming=False: Model())
+        get_llm = staticmethod(lambda streaming=False, web_search_mode=None: Model())
         extract_text_content = staticmethod(lambda value: value)
     app = types.ModuleType("app"); agent = types.ModuleType("app.agent"); llm = types.ModuleType("app.agent.llm"); helper = types.ModuleType("app.agent.llm.helper")
     helper.LLMHelper = Helper
     monkeypatch.setitem(sys.modules, "app", app); monkeypatch.setitem(sys.modules, "app.agent", agent); monkeypatch.setitem(sys.modules, "app.agent.llm", llm); monkeypatch.setitem(sys.modules, "app.agent.llm.helper", helper)
-    assert G.MoviePilotAdapter().ai_queries({"names": ["A.mkv"]}) == ["A 2024", "B", "C"]
+    with pytest.raises(ValueError, match="query_schema_invalid"):
+        G.MoviePilotAdapter().ai_queries({"eligible": True, "fragments": [{"ref": "f0", "text": "A.mkv"}]})
 
 
 def test_current_async_get_llm_contract_is_supported(monkeypatch):
     class Model:
-        async def ainvoke(self, prompt): return types.SimpleNamespace(content='{"one":{"queries":[{"title":"Film"}]}}')
+        async def ainvoke(self, prompt): return types.SimpleNamespace(content='{"queries":[{"text":"Film","spans":[{"ref":"f0","start":0,"end":4}]}]}')
     class Helper:
         @staticmethod
-        async def get_llm(streaming=False): return Model()
+        async def get_llm(streaming=False, web_search_mode=None):
+            assert web_search_mode == "disabled"
+            return Model()
         extract_text_content = staticmethod(lambda value: value)
     helper = types.ModuleType("app.agent.llm.helper"); helper.LLMHelper = Helper
     monkeypatch.setitem(sys.modules, "app.agent.llm.helper", helper)
-    assert G.MoviePilotAdapter().ai_queries({"names": ["Film.mkv"]}) == ["Film"]
+    assert G.MoviePilotAdapter().ai_queries({"eligible": True, "fragments": [{"ref": "f0", "text": "Film.mkv"}]}) == ["Film"]
 
 
 def test_golden_audit_cases_replay_through_v5_classifier(tmp_path):
@@ -363,7 +371,7 @@ def test_one_object_failure_does_not_abort_later_objects(tmp_path):
     assert service.ledger.current_job()["status"] == "completed"
 
 
-def test_ambiguous_identity_queries_are_batched_by_four(tmp_path):
+def test_query_extraction_is_single_object_and_bounded(tmp_path):
     class Adapter(FakeAdapter):
         def recognize(self, path): return {}
         def ai_queries_batch(self, items):
@@ -375,7 +383,7 @@ def test_ambiguous_identity_queries_are_batched_by_four(tmp_path):
     service._discover = lambda job_id: G.Inventory(objects, [], [], [])
     job = service.ledger.begin_job("full")
     service._run(job, "full", None)
-    assert batches == [4, 4, 1]
+    assert batches == [1] * 8
     assert len(service.findings()["confirmations"]) == 9
 
 
@@ -384,7 +392,7 @@ def test_first_batch_is_saved_before_second_ai_batch_starts(tmp_path):
         def recognize(self, path): return {}
         def ai_queries_batch(self, items):
             batches.append([key for key, _ in items])
-            if len(batches) == 2:
+            if len(batches) == 5:
                 assert service.ledger.current_job()["done"] == 4
                 assert len(service.findings()["confirmations"]) == 4
             return {key: [] for key, _ in items}
@@ -395,7 +403,7 @@ def test_first_batch_is_saved_before_second_ai_batch_starts(tmp_path):
     service._discover = lambda job_id: G.Inventory(objects, [], [], [])
     job = service.ledger.begin_job("full")
     service._run(job, "full", None)
-    assert [len(batch) for batch in batches] == [4, 4, 1]
+    assert [len(batch) for batch in batches] == [1] * 8
     assert service.ledger.current_job()["done"] == 9
 
 
@@ -410,6 +418,7 @@ def test_blocked_ai_can_be_cancelled_and_cancel_is_not_failure(tmp_path):
         def search(self, query): return []
     service = G.GovernorService(tmp_path, Adapter(), ai_enabled=True)
     obj = {"id": "one", "label": "one", "fingerprint": "fp", "root": {"path": "/fixture/one"}, "entries": [{"path": "/fixture/one.mkv"}], "complete": True}
+    service._query_packet = lambda _: {"eligible": True, "reason": "no_usable_query", "fragments": [{"ref": "f0", "text": "???"}]}
     service._discover = lambda job_id: G.Inventory([obj], [], [], [])
     service.start("full")
     assert entered.wait(1)
@@ -631,7 +640,7 @@ def test_fixtures_are_deidentified_and_cover_real_baseline_categories():
 
 
 class LocalFixtureAdapter(FakeAdapter):
-    """真实临时文件 + 正式公开逐对 adapter；识别和 preview 使用确定性桩。"""
+    """临时文件真值oracle；不冒充生产SDK已提供独立硬链接判别。"""
 
     def __init__(self):
         super().__init__()
@@ -646,7 +655,16 @@ class LocalFixtureAdapter(FakeAdapter):
         stat = item.stat()
         return {"path": str(item), "storage": storage, "type": "file" if item.is_file() else "dir", "size": stat.st_size, "modify_time": stat.st_mtime_ns}
 
-    relationship = G.MoviePilotAdapter.relationship
+    def relationship(self, source, target):
+        if source.get("storage", "local") != "local" or target.get("storage", "local") != "local":
+            return {"status": "unsupported"}
+        a, b = Path(source["path"]), Path(target["path"])
+        if not a.is_file() or not b.is_file() or a.resolve() == b.resolve():
+            return {"status": "unproven"}
+        if a.is_symlink() or b.is_symlink():
+            return {"status": "unsupported"}
+        from app.sdk.utilities import SystemUtils
+        return {"status": "verified" if SystemUtils.is_hardlink(a, b) else "unproven", "method": "temporary_file_oracle_not_host_capability"}
 
     def recognize(self, path):
         self.recognize_calls += 1
@@ -813,10 +831,10 @@ def test_candidate_cache_age_is_not_extended_by_repeated_observation(tmp_path):
     saved = service.ledger.one("SELECT * FROM identities WHERE object_id=?", (obj["id"],))
     run_local_fixture(service, inv, confirmed_identity=False)
     assert service.ledger.one("SELECT * FROM identities WHERE object_id=?", (obj["id"],))["updated_at"] == saved["updated_at"]
-    assert adapter.ai_calls == 1
+    assert adapter.ai_calls == 0  # Film是可用搜索词，数据库空结果不再触发AI。
     service.ledger.execute("UPDATE identities SET updated_at='2000-01-01T00:00:00+00:00'")
     run_local_fixture(service, inv, confirmed_identity=False)
-    assert adapter.ai_calls == 2
+    assert adapter.ai_calls == 0
 
 
 @pytest.mark.parametrize("failure", ["missing_file", "failed_summary"])
@@ -860,14 +878,18 @@ def test_unit_commit_rolls_back_identity_preview_and_findings_together(tmp_path,
     target.hardlink_to(source)
     service = G.GovernorService(tmp_path / "state", adapter)
     run_local_fixture(service, inv)
+    # 开始新任务会将旧快照标为历史；事务失败仍须保持所有已存事实原样。
+    job_id = service.ledger.begin_job("incremental")
     before = service.detail(obj["id"])
+    stored = service.ledger.query("SELECT * FROM observations WHERE object_id=? ORDER BY kind", (obj["id"],))
     adapter.naming = {"MOVIE_RENAME_FORMAT": "changed"}
     def fail_commit(*args):
         raise RuntimeError("injected commit failure")
     monkeypatch.setattr(service.ledger, "replace_findings", fail_commit)
     with pytest.raises(RuntimeError, match="injected commit failure"):
-        service._process(service.ledger.begin_job("incremental"), obj, inv)
+        service._process(job_id, obj, inv)
     assert service.detail(obj["id"]) == before
+    assert service.ledger.query("SELECT * FROM observations WHERE object_id=? ORDER BY kind", (obj["id"],)) == stored
 
 
 def test_timeouts_keep_a_service_wide_limit_and_late_results_cannot_commit(tmp_path):
@@ -898,6 +920,7 @@ def test_timeouts_keep_a_service_wide_limit_and_late_results_cannot_commit(tmp_p
 
 def test_public_pair_adapter_does_not_promote_false_errors_or_foreign_storage(tmp_path, monkeypatch):
     adapter, _, _, source, target, _ = local_fixture(tmp_path)
+    adapter.relationship = G.MoviePilotAdapter.relationship.__get__(adapter)
     source_ref = {"path": str(source), "storage": "local", "type": "file"}
     target_ref = {"path": str(target), "storage": "local", "type": "file"}
     target.write_bytes(source.read_bytes())

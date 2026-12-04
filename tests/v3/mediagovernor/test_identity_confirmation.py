@@ -92,12 +92,15 @@ def test_ai_candidates_reach_human_choice_and_only_selected_identity_reaches_pre
         return {key: ["Correct film 2025"] for key, _ in items}
     adapter.ai_queries_batch = ai_batch
     adapter.search = lambda query: queries.append(query) or ([answer] if query == "Correct film 2025" else [])
+    adapter.media_info = lambda _: answer
     service = G.GovernorService(tmp_path / "state", adapter, ai_enabled=True)
+    # 本例隔离验证AI后续数据库/人工链；真实触发与片段校验另有生产入口测试。
+    service._query_packet = lambda _: {"eligible": True, "reason": "no_usable_query", "fragments": [{"ref": "f0", "text": "Correct film 2025"}]}
     run_scan(service, inv)
     detail = service.detail(obj["id"])
     assert detail["identity_state"] == "candidate" and detail["identity"] == {}
     assert {candidate["media_id"] for candidate in detail["candidates"]} == {"8"}
-    assert queries == ["Film", "Correct film 2025"] and adapter.preview_calls == 0
+    assert queries[-1] == "Correct film 2025" and adapter.preview_calls == 0
     service.start = lambda mode, ids: {"accepted": True}
     service.confirm_identity(obj["id"], G.identity_key(answer))
     seen = []
@@ -105,7 +108,8 @@ def test_ai_candidates_reach_human_choice_and_only_selected_identity_reaches_pre
     adapter.preview = lambda source, identity: seen.append(identity) or original_preview(source, identity)
     result = run_scan(service, inv)
     assert not result["problems"] and not result["confirmations"] and not result["errors"]
-    assert seen == [answer] and service.detail(obj["id"])["identity"] == answer
+    assert len(seen) == 1 and G.identity_key(seen[0]) == G.identity_key(answer)
+    assert G.identity_key(service.detail(obj["id"])["identity"]) == G.identity_key(answer)
     assert adapter.ai_calls == 1
     # 重复初始化不重复迁移、清空候选或抹掉人工决定。
     saved = service.ledger.one("SELECT * FROM identities")

@@ -173,16 +173,18 @@ def test_ai_budget_defers_without_negative_caching(tmp_path, monkeypatch):
     objects = [{"id": str(i), "label": f"Film{i}", "fingerprint": str(i), "root": {"path": f"/fixture/Film{i}"}, "entries": [{"path": f"/fixture/Film{i}.mkv", "type": "file"}], "complete": True} for i in range(9)]
     service._discover = lambda _: G.Inventory(objects, [], [], [])
     monkeypatch.setattr(G, "MAX_AI_BATCHES_PER_JOB", 1)
+    service._query_packet = lambda _: {"eligible": True, "reason": "no_usable_query", "fragments": [{"ref": "f0", "text": "???"}]}
     service._run(service.ledger.begin_job("full"), "full", None)
     assert adapter.ai_calls == 1
     deferred = service.ledger.query("SELECT * FROM identities WHERE provenance='ai_budget_deferred'")
-    assert len(deferred) == 5
+    assert len(deferred) == 8
     assert all(not service._identity_cache_usable(row, objects[int(row["object_id"])]) for row in deferred)
 
 
 def test_database_error_after_ai_is_visible(tmp_path):
     service, adapter, _, _ = tree_service(tmp_path)
     service.ai_enabled = True
+    service._query_packet = lambda _: {"eligible": True, "reason": "no_usable_query", "fragments": [{"ref": "f0", "text": "AI query"}]}
     adapter.recognize = lambda _: {}
     adapter.ai_queries_batch = lambda items: {key: ["AI query"] for key, _ in items}
     def search(query):
@@ -198,24 +200,26 @@ def test_database_error_after_ai_is_visible(tmp_path):
 
 @pytest.mark.parametrize("content", ["not JSON", '{}', '{"one":{"queries":"wrong"}}'])
 def test_invalid_ai_response_is_not_cached_as_empty_candidates(monkeypatch, content):
-    helper = types.SimpleNamespace(get_llm=lambda **_: types.SimpleNamespace(invoke=lambda _: types.SimpleNamespace(content=content)), extract_text_content=lambda value: value)
+    async def invoke(_): return types.SimpleNamespace(content=content)
+    helper = types.SimpleNamespace(get_llm=lambda streaming=False, web_search_mode=None: types.SimpleNamespace(ainvoke=invoke), extract_text_content=lambda value: value)
     monkeypatch.setitem(sys.modules, "app.agent.llm.helper", types.SimpleNamespace(LLMHelper=helper))
     adapter = G.MoviePilotAdapter()
     adapter.last_ai_usage = {"total_tokens": 999}
     with pytest.raises(ValueError):
-        adapter.ai_queries_batch([("one", {})])
+        adapter.ai_queries_batch([("one", {"eligible": True, "fragments": []})])
     assert adapter.last_ai_usage is None
 
 
 def test_ai_usage_is_provider_reported_and_absence_is_unknown(monkeypatch):
-    response = types.SimpleNamespace(content='{"one":{"queries":[]}}', usage_metadata={"input_tokens": 12, "output_tokens": 3, "total_tokens": 15})
-    helper = types.SimpleNamespace(get_llm=lambda **_: types.SimpleNamespace(invoke=lambda _: response), extract_text_content=lambda value: value)
+    response = types.SimpleNamespace(content='{"queries":[]}', usage_metadata={"input_tokens": 12, "output_tokens": 3, "total_tokens": 15})
+    async def invoke(_): return response
+    helper = types.SimpleNamespace(get_llm=lambda streaming=False, web_search_mode=None: types.SimpleNamespace(ainvoke=invoke), extract_text_content=lambda value: value)
     monkeypatch.setitem(sys.modules, "app.agent.llm.helper", types.SimpleNamespace(LLMHelper=helper))
     adapter = G.MoviePilotAdapter()
-    assert adapter.ai_queries_batch([("one", {})]) == {"one": []}
+    assert adapter.ai_queries_batch([("one", {"eligible": True, "fragments": []})]) == {"one": []}
     assert adapter.last_ai_usage == {"input_tokens": 12, "output_tokens": 3, "total_tokens": 15}
     response.usage_metadata = None
-    adapter.ai_queries_batch([("one", {})])
+    adapter.ai_queries_batch([("one", {"eligible": True, "fragments": []})])
     assert adapter.last_ai_usage is None
 
 
