@@ -12,9 +12,9 @@ from .governor import GovernorService, identity_key
 
 try:
     from app.schemas.types import EventType
-    from app.sdk.events import eventmanager
+    from app.sdk.events import eventmanager, snapshot_event_data
 except ImportError:  # pragma: no cover - 仅本地轻量测试没有宿主事件总线
-    eventmanager = EventType = None
+    eventmanager = EventType = snapshot_event_data = None
 
 
 class GovernorResponse(BaseModel):
@@ -27,7 +27,7 @@ class MediaGovernor(_PluginBase):
     plugin_name = "媒体治理"
     plugin_desc = "逐作品核对当前文件与 MoviePilot 应有结果，找出整理失败和假成功。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "5.1.11"
+    plugin_version = "5.1.12"
     plugin_author = "MoviePilotMediaGovernor contributors"
     author_url = ""
     plugin_config_prefix = "mediagovernor_"
@@ -44,11 +44,13 @@ class MediaGovernor(_PluginBase):
             self._service = old_service
             self._service.ai_enabled = bool((config or {}).get("ai_enabled", False))
             self._service.read_only = (config or {}).get("read_only") is not False
+            self._service.task_evidence_enabled = (config or {}).get("task_evidence_enabled") is True
             if self._enabled:
                 self._register_transfer_events()
             return
-        self._service = GovernorService(self.get_data_path(), ai_enabled=bool((config or {}).get("ai_enabled", False)), read_only=(config or {}).get("read_only") is not False)
-        self._registered_events = False
+        self._service = GovernorService(self.get_data_path(), ai_enabled=bool((config or {}).get("ai_enabled", False)),
+                                        read_only=(config or {}).get("read_only") is not False,
+                                        task_evidence_enabled=(config or {}).get("task_evidence_enabled") is True)
         if self._enabled:
             self._register_transfer_events()
 
@@ -61,13 +63,13 @@ class MediaGovernor(_PluginBase):
 
     @staticmethod
     def get_render_mode() -> tuple[str, str]:
-        return "vue", "dist/v5.1.11/assets"
+        return "vue", "dist/v5.1.12/assets"
 
     def get_sidebar_nav(self) -> list[dict[str, Any]]:
         return []
 
     def get_form(self) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-        return [], {"enabled": False, "ai_enabled": False, "read_only": True}
+        return [], {"enabled": False, "ai_enabled": False, "read_only": True, "task_evidence_enabled": False}
 
     def get_page(self) -> list[dict[str, Any]]:
         return []
@@ -154,20 +156,32 @@ class MediaGovernor(_PluginBase):
             return GovernorResponse(success=False, message=str(error))
 
     def _register_transfer_events(self) -> None:
-        if self._registered_events or not eventmanager or not EventType:
+        if self._registered_events or not self._service.task_evidence_enabled or not eventmanager or not EventType or not snapshot_event_data:
             return
-        for event_type in (EventType.TransferComplete, EventType.TransferFailed):
-            eventmanager.add_event_listener(event_type, self._on_transfer_result)
-        self._registered_events = True
+        registration = self._registered_events
+        kinds = []
+        for name, kind in (("DownloadAdded", "download_intent"), ("TransferComplete", "transfer_complete"), ("TransferFailed", "transfer_failed")):
+            event_type = getattr(EventType, name, None)
+            if event_type is None:
+                continue
+            def receive(event: Any, event_type=event_type, kind=kind, service=self._service) -> None:
+                if registration is not self._registered_events or service is not self._service or not self._enabled or not service.task_evidence_enabled:
+                    return
+                payload = snapshot_event_data(event_type, event.event_data).payload
+                service.record_task_event(kind, payload, event.event_id)
 
-    def _on_transfer_result(self, event: Any) -> None:
-        self._service.mark_dirty(event)
+            eventmanager.add_event_listener(event_type, receive)
+            registration.append((event_type, receive))
+            kinds.append(kind)
+        self._service.task_event_kinds = tuple(kinds)
 
     def _unregister_transfer_events(self) -> None:
-        if getattr(self, "_registered_events", False) and eventmanager and EventType:
-            for event_type in (EventType.TransferComplete, EventType.TransferFailed):
-                eventmanager.remove_event_listener(event_type, self._on_transfer_result)
-        self._registered_events = False
+        registered, self._registered_events = getattr(self, "_registered_events", []), []
+        if eventmanager:
+            for event_type, receive in registered:
+                eventmanager.remove_event_listener(event_type, receive)
+        if service := getattr(self, "_service", None):
+            service.task_event_kinds = ()
 
     def stop_service(self) -> None:
         self._unregister_transfer_events()

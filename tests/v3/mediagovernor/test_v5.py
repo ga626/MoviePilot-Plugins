@@ -201,16 +201,28 @@ def test_sqlite_ledger_has_five_tables_and_does_not_touch_legacy_map(tmp_path):
 def test_reinitialization_never_duplicates_event_listeners():
     module = load_plugin_with_host_boundary()
     active = set()
-    module.EventType = types.SimpleNamespace(TransferComplete="complete", TransferFailed="failed")
+    module.EventType = types.SimpleNamespace(DownloadAdded="download", TransferComplete="complete", TransferFailed="failed")
+    module.snapshot_event_data = lambda event_type, data: types.SimpleNamespace(payload=data)
     module.eventmanager = types.SimpleNamespace(
         add_event_listener=lambda event, handler: active.add((event, handler)),
         remove_event_listener=lambda event, handler: active.discard((event, handler)),
     )
     plugin = module.MediaGovernor()
-    plugin.init_plugin({"enabled": True}); plugin.init_plugin({"enabled": True})
-    assert len(active) == 2
+    plugin.init_plugin({"enabled": True})
+    assert not active
+    plugin.init_plugin({"enabled": True, "task_evidence_enabled": True})
+    plugin.init_plugin({"enabled": True, "task_evidence_enabled": True})
+    assert {kind for kind, _ in active} == {"download", "complete", "failed"}
+    assert len(active) == 3
+    assert len(plugin._service.status()["registration"]["subscribed_kinds"]) == 3
+    handler = next(handler for kind, handler in active if kind == "failed")
+    handler(types.SimpleNamespace(event_id="fixture-event", event_data={"fileitem": {"path": "/fixture/a.mkv", "storage": "local", "type": "file"}}))
+    assert plugin._service.status()["registration"]["pending_receipts"] == 1
+    assert plugin._service.status()["job"]["status"] == "idle"
     plugin.stop_service()
     assert active == set()
+    handler(types.SimpleNamespace(event_id="late", event_data={}))
+    assert plugin._service.status()["registration"]["pending_receipts"] == 1
 
 
 def test_download_hash_is_the_primary_work_boundary_and_unmatched_is_not_guessed():
@@ -361,7 +373,7 @@ def test_one_object_failure_does_not_abort_later_objects(tmp_path):
     objects = [{"id": value, "label": value, "fingerprint": value, "root": {"path": f"/fixture/{value}"}, "entries": [], "complete": True} for value in ("bad", "good")]
     service._discover = lambda job_id: G.Inventory(objects, [], [], [])
     seen = []
-    def process(job_id, obj, inv, resolved=None, force_preview=False, observations=None):
+    def process(job_id, obj, inv, resolved=None, force_preview=False, observations=None, registration=None):
         seen.append(obj["id"])
         if obj["id"] == "bad": raise RuntimeError("boom")
         service.ledger.replace_findings(obj["id"], [])
@@ -626,12 +638,14 @@ def test_repair_executes_frozen_plan_once_and_then_rechecks(tmp_path):
         raise AssertionError("修复确认必须是一次性的")
 
 
-def test_stop_is_cooperative_and_event_marking_only_sets_dirty(tmp_path):
-    service = G.GovernorService(tmp_path, FakeAdapter())
+def test_stop_is_cooperative_and_events_do_not_globally_mark_dirty(tmp_path):
+    service = G.GovernorService(tmp_path, FakeAdapter(), task_evidence_enabled=True)
     obj = {"id": "one", "label": "one", "fingerprint": "fp", "root": {}, "entries": [], "complete": True}
     service.ledger.upsert_object(obj); service.ledger.execute("UPDATE objects SET dirty=0")
-    service.mark_dirty({"path": "/ignored"})
-    assert service.ledger.one("SELECT dirty FROM objects WHERE id='one'")["dirty"] == 1
+    service.record_task_event("transfer_failed", {"fileitem": {"path": "/fixture/ignored.mkv", "storage": "local", "type": "file"}}, "fixture-event")
+    assert service.ledger.one("SELECT dirty FROM objects WHERE id='one'")["dirty"] == 0
+    assert service.status()["registration"]["pending_receipts"] == 1
+    assert service.status()["job"]["status"] == "idle"
     assert service.stop() is True
 
 

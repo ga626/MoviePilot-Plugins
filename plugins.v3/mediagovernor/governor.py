@@ -26,6 +26,7 @@ from typing import Any
 from .adjudication import (REVISION, IdentityResolution, QueryResults, adjudicate_identity, associated, build_snapshot,
                            evaluate_candidate, extraction_packet, file_placement, physical_state, split_identity,
                            validate_queries, query_error_kind)
+from .registration import EVENT_LIMIT, SCHEMA as REGISTRATION_SCHEMA, event_receipt, project_registrations, source_ref
 
 VIDEO_EXTENSIONS = {".mkv", ".mp4", ".avi", ".mov", ".wmv", ".m4v", ".ts", ".m2ts", ".iso"}
 SIDECAR_EXTENSIONS = {".srt", ".ass", ".ssa", ".sub", ".nfo", ".jpg", ".jpeg", ".png", ".webp"}
@@ -929,6 +930,14 @@ class Ledger:
                     file_id TEXT PRIMARY KEY, file_fp TEXT NOT NULL,
                     assignment_id TEXT NOT NULL, identity_json TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS registration_events (
+                    sequence INTEGER PRIMARY KEY AUTOINCREMENT, event_key TEXT NOT NULL UNIQUE,
+                    kind TEXT NOT NULL, source_ref TEXT, task_ref TEXT, facts_json TEXT NOT NULL,
+                    pending INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS registration_retention (
+                    id INTEGER PRIMARY KEY CHECK(id=1), discarded INTEGER NOT NULL
+                );
             """)
             if "physical_key" not in {row[1] for row in db.execute("PRAGMA table_info(library_files)")}:
                 db.execute("ALTER TABLE library_files ADD COLUMN physical_key TEXT")
@@ -1030,6 +1039,32 @@ class Ledger:
             "INSERT INTO observations VALUES(?,?,?,?,?,?) ON CONFLICT(object_id,kind) DO UPDATE SET complete=excluded.complete,fingerprint=excluded.fingerprint,payload_json=excluded.payload_json,updated_at=excluded.updated_at",
             (object_id, kind, int(complete), fp, json_text(payload), utcnow()),
         )
+
+    def record_registration_event(self, receipt: dict[str, Any]) -> None:
+        with self._session() as db:
+            inserted = db.execute(
+                "INSERT INTO registration_events(event_key,kind,source_ref,task_ref,facts_json,pending) VALUES(?,?,?,?,?,?) "
+                "ON CONFLICT(event_key) DO NOTHING",
+                (receipt["key"], receipt["kind"], receipt["source_ref"], receipt["task_ref"], json_text(receipt["facts"]),
+                 int(receipt["kind"] != "download_intent")),
+            )
+            if inserted.rowcount:
+                pruned = db.execute("DELETE FROM registration_events WHERE sequence < "
+                                    "(SELECT sequence FROM registration_events ORDER BY sequence DESC LIMIT 1 OFFSET ?)",
+                                    (EVENT_LIMIT - 1,)).rowcount
+                if pruned:
+                    db.execute("INSERT INTO registration_retention VALUES(1,?) ON CONFLICT(id) DO UPDATE SET discarded=discarded+excluded.discarded",
+                               (pruned,))
+
+    def registration_receipts(self) -> list[dict[str, Any]]:
+        rows = self.query("SELECT sequence,kind,source_ref,task_ref,facts_json,pending FROM registration_events ORDER BY sequence")
+        for row in rows:
+            row["facts"] = json.loads(row.pop("facts_json"))
+        return rows
+
+    def acknowledge_registration_events(self, sequences: list[int]) -> None:
+        with self._session() as db:
+            db.executemany("UPDATE registration_events SET pending=0 WHERE sequence=? AND pending=1", ((value,) for value in sequences))
 
     def begin_job(self, mode: str, total: int = 0) -> str:
         job_id = stable_id(time.time_ns(), mode)
@@ -1380,13 +1415,15 @@ class MoviePilotAdapter:
 
 
 class GovernorService:
-    def __init__(self, data_path: Path, adapter: MoviePilotAdapter | None = None, *, ai_enabled: bool = False, read_only: bool = True):
+    def __init__(self, data_path: Path, adapter: MoviePilotAdapter | None = None, *, ai_enabled: bool = False, read_only: bool = True, task_evidence_enabled: bool = False):
         self.ledger = Ledger(data_path / "governor-v5.sqlite3")
         self._invalidate_automatic_confirmations()
         self.ledger.execute("UPDATE jobs SET status='interrupted',phase='INTERRUPTED',current='宿主上次退出时任务未完成',finished_at=? WHERE status='running'", (utcnow(),))
         self.adapter = adapter or MoviePilotAdapter()
         self.ai_enabled = ai_enabled
         self.read_only = read_only
+        self.task_evidence_enabled = task_evidence_enabled
+        self.task_event_kinds: tuple[str, ...] = ()
         self._thread: threading.Thread | None = None
         self._cancel = threading.Event()
         self._lock = threading.RLock()
@@ -1589,8 +1626,9 @@ class GovernorService:
                     results.append(outcome.get("value"))
         return results
 
-    def mark_dirty(self, _event: Any = None) -> None:
-        self.ledger.execute("UPDATE objects SET dirty=1")
+    def record_task_event(self, kind: str, payload: Any, event_id: Any) -> None:
+        if self.task_evidence_enabled and payload is not None and (receipt := event_receipt(kind, payload, event_id)):
+            self.ledger.record_registration_event(receipt)
 
     def _host_contract(self) -> str:
         version = getattr(self.adapter, "host_version", None)
@@ -2656,7 +2694,7 @@ class GovernorService:
                 "unverified_candidates": unproven, "policy": "selected" if all(row.get("directory_policy", {}).get("status") == "selected" for row in preview_items) else "unresolved"}
         return findings
 
-    def _process(self, job_id: str, obj: dict[str, Any], inventory: Inventory, resolved: tuple[str, dict[str, Any], list[dict[str, Any]], str] | None = None, force_preview: bool = False, observations=None) -> None:
+    def _process(self, job_id: str, obj: dict[str, Any], inventory: Inventory, resolved: tuple[str, dict[str, Any], list[dict[str, Any]], str] | None = None, force_preview: bool = False, observations=None, registration=None) -> None:
         histories = self._histories_for(obj, inventory.histories)
         self._check_cancelled(job_id)
         identity_before = self.ledger.one("SELECT * FROM identities WHERE object_id=?", (obj["id"],))
@@ -2765,6 +2803,15 @@ class GovernorService:
             if obj.get("complete"):
                 self.ledger.save_identity(obj["id"], state, obj["fingerprint"], identity, candidates, provenance, updated_at=candidate_time if state == "candidate" else None)
             self.ledger.save_observation(obj["id"], "source", bool(obj.get("complete")), obj["fingerprint"], {"object": obj, "histories": histories})
+            if registration is not None:
+                self.ledger.save_observation(obj["id"], "source_registration", bool(obj.get("complete")), obj["fingerprint"],
+                    {**{key: value for key, value in registration.items() if key != "pending"}, "job_id": job_id})
+                # A failed/unsupported preview or incomplete read cannot consume the
+                # transfer receipt. A newer receipt is never in this job's snapshot.
+                if registration["pending"] and obj.get("complete") and preview_cache_usable(preview, str(preview.get("_basis") or "")):
+                    represented = {source_ref(row.get("source_storage") or (obj.get("root") or {}).get("storage") or "local", row.get("source"))
+                                   for row in self._preview_items(preview)}
+                    self.ledger.acknowledge_registration_events([sequence for sequence, ref in registration["pending"] if ref in represented])
             self.ledger.save_observation(obj["id"], "preview", preview_cache_usable(preview, str(preview.get("_basis") or "")), fingerprint(self._preview_items(preview)), preview)
             complete = physical_decision["status"] == "complete"
             self.ledger.save_observation(obj["id"], "relations", complete, obj["fingerprint"], observation)
@@ -2787,6 +2834,7 @@ class GovernorService:
         inventory_seconds = None
         terminal = {}
         try:
+            receipts = self.ledger.registration_receipts() if self.task_evidence_enabled else []
             inventory = self._discover_selected(job_id, object_ids) if object_ids else self._discover(job_id)
             inventory_seconds = time.monotonic() - started
             self._check_cancelled(job_id)
@@ -2823,6 +2871,11 @@ class GovernorService:
             # 增量运行仍逐项做廉价的目标存在性探针，以发现用户在文件管理器中的删除/移动；
             # 身份和官方预览在指纹、规则与目录配置未变化时复用，不再次消耗 AI 或重算路径。
             selected = list(inventory.objects)
+            registrations, unmatched = project_registrations(selected, receipts, full_scope=not object_ids and not inventory.errors)
+            self.ledger.save_observation(job_id, "registration_scope", not object_ids and not inventory.errors, REGISTRATION_SCHEMA,
+                {"scope": "selected" if object_ids else "full_inventory", "inventory_complete": not inventory.errors,
+                 "unmatched_pending_receipts": len(unmatched) if not object_ids and not inventory.errors else None,
+                 "affected_objects": sum(bool(row["pending"]) for row in registrations.values())})
             self.ledger.update_job(job_id, phase="RECONCILING", total=len(selected), done=0, current="准备逐批核对作品")
             self.ledger.save_observation(job_id, "selection", True, "selected", {"count": len(selected)})
             completed = 0
@@ -2838,7 +2891,10 @@ class GovernorService:
                     self._check_cancelled(job_id)
                     self.ledger.update_job(job_id, phase="RECONCILING", current=f"核对：{obj['label']}", done=completed)
                     try:
-                        self._process(job_id, obj, inventory, resolved.get(obj["id"]), force_preview=mode == "full", observations=observations)
+                        registration = registrations[obj["id"]]
+                        self._process(job_id, obj, inventory, resolved.get(obj["id"]),
+                                      force_preview=mode == "full" or bool(registration["pending"]),
+                                      observations=observations, registration=registration)
                     except AuditCancelled:
                         raise
                     except Exception as error:  # noqa: BLE001 - 单项失败也有本轮回执
@@ -2993,10 +3049,18 @@ class GovernorService:
         inventory_result = self.ledger.one("SELECT payload_json FROM observations WHERE object_id=? AND kind='inventory_result'", (job.get("id"),))
         inventory = json.loads(inventory_result["payload_json"]) if inventory_result else {}
         metric = self.ledger.one("SELECT payload_json FROM observations WHERE object_id=? AND kind='audit_metrics'", (job.get("id"),))
+        event_counts = {row["kind"]: row["count"] for row in self.ledger.query("SELECT kind,COUNT(*) count FROM registration_events GROUP BY kind")}
+        pending_events = self.ledger.one("SELECT COUNT(*) count FROM registration_events WHERE pending=1")["count"]
+        retention = self.ledger.one("SELECT discarded FROM registration_retention WHERE id=1")
+        registration = self.ledger.one("SELECT payload_json FROM observations WHERE object_id=? AND kind='registration_scope'", (job.get("id"),))
         pending = max(0, int(json.loads(selection["payload_json"])["count"]) - int(job.get("done") or 0)) if selection else None
         return {"job": job, "counts": counts, "pending_objects": pending, "discovery_complete": bool(selection),
                 "inventory_errors": inventory.get("error_count", 0), "inventory_notices": inventory.get("notices", []), "library": inventory.get("library", {}),
                 "metrics": json.loads(metric["payload_json"]) if metric else None,
+                "registration": {"enabled": self.task_evidence_enabled, "subscribed_kinds": list(self.task_event_kinds),
+                                 "retained_by_kind": event_counts,
+                                 "pending_receipts": pending_events, "discarded_receipts": retention["discarded"] if retention else 0,
+                                 "last_scope": json.loads(registration["payload_json"]) if registration else None},
                 "queued_rechecks": len(self.ledger.query("SELECT object_id FROM observations WHERE kind='recheck_queue' AND complete=0")),
                 "objects": (self.ledger.one("SELECT COUNT(*) count FROM objects WHERE status!='REMOVED'") or {}).get("count", 0), "readonly_inflight": self._read_inflight, "readonly_limit": MAX_READ_WORKERS, "ai_enabled": self.ai_enabled, "read_only": self.read_only}
 
@@ -3056,6 +3120,9 @@ class GovernorService:
         if adjudication["stale"]:
             adjudication["eligibility"] = {"normal_allowed": False, "readonly_preview_allowed": False, "repair_allowed": False, "blocked_by": ["snapshot_stale"]}
         extraction = self.ledger.one("SELECT payload_json FROM observations WHERE object_id=? AND kind='query_extraction'", (object_id,))
+        registration_row = self.ledger.one("SELECT fingerprint,payload_json FROM observations WHERE object_id=? AND kind='source_registration'", (object_id,))
+        registration = json.loads(registration_row["payload_json"]) if registration_row else {"schema": REGISTRATION_SCHEMA, "source_inventory": "not_checked"}
+        registration["stale"] = not registration_row or registration_row["fingerprint"] != obj["fingerprint"] or obj["status"] == "REMOVED"
         if not usable and identity_key(chosen) and not any(identity_key(value) == identity_key(chosen) for value in candidates):
             candidates.insert(0, chosen)
         file_groups = {}
@@ -3068,6 +3135,7 @@ class GovernorService:
         return {
             "id": object_id, "title": obj["label"], "fingerprint": obj["fingerprint"],
             "source": json.loads(source.get("payload_json") or "{}"),
+            "registration": registration,
             "identity_state": identity["state"] if usable else "candidate",
             "identity": chosen if usable else {},
             "adjudication": adjudication,
