@@ -54,12 +54,20 @@ def test_target_occupied_does_not_become_missing(tmp_path):
     assert service.detail(obj["id"])["adjudication"]["placement"]["files"][0]["status"] == "target_occupied"
 
 
-def test_missing_with_alternate_does_not_guess_category_from_path(tmp_path):
+@pytest.mark.parametrize("effective_preview", [False, True])
+def test_missing_with_alternate_does_not_guess_category_from_path(tmp_path, effective_preview):
     adapter, _, _, obj, inv, targets, _ = storage_contract_fixture(tmp_path, linked=False)
     other = targets[0].parent / "anime" / targets[0].name
     other.parent.mkdir()
     other.hardlink_to(Path(obj["entries"][0]["path"]))
     inv.histories = [{"src": obj["entries"][0]["path"], "dest": str(other)}]
+    if effective_preview:
+        inv.library_roots[0].update(library_category_folder=True)
+        adapter.preview_value["items"][0]["directory_policy"] = {
+            "status": "selected", "media_type": "movie", "category_id": "expected",
+            "category_basis": "official_effective", "effective_category_id": "expected",
+            "policy_revision": "fixture-policy",
+        }
     service = G.GovernorService(tmp_path / "state", adapter)
     result = run_scan(service, inv)
     assert {row["kind"] for row in result["problems"]} == {"expected_target_missing"}
@@ -67,6 +75,9 @@ def test_missing_with_alternate_does_not_guess_category_from_path(tmp_path):
     file = service.detail(obj["id"])["adjudication"]["placement"]["files"][0]
     assert file["expected_missing"] and file["other_associated"] == 1
     assert file["classification"]["status"] == "boundary_unproven"
+    if effective_preview:
+        assert file["classification"]["effective_id"] == "expected"
+        assert file["classification"]["expected_id"] is None
 
 
 def test_expected_relation_is_checked_after_weak_budget_exhausted(tmp_path, monkeypatch):

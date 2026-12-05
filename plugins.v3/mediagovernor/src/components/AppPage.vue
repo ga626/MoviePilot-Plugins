@@ -2,11 +2,13 @@
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { unwrapMoviePilotResponse } from '../lib/moviepilot-response.js'
 import { layerLabel, mappingCounts } from '../lib/adjudication-view.js'
+import { auditReadRows, formatAuditSeconds } from '../lib/audit-metrics.js'
 
 const props = defineProps({ api: { type: Object, default: () => ({}) } })
 const snapshot = ref({ status: { job: { status: 'idle', phase: 'IDLE', total: 0, done: 0, current: '尚未检查', error: '' }, counts: {}, objects: 0 }, problems: [], confirmations: [], errors: [] })
 const busy = ref(false)
 const message = ref('')
+const resultSyncError = ref(false)
 const selected = ref(null)
 const repairPlan = ref(null)
 const confirmingRepair = ref(false)
@@ -23,6 +25,8 @@ const filePage = ref(0)
 const visibleFiles = computed(() => (selected.value?.files || []).slice(filePage.value * 100, (filePage.value + 1) * 100))
 const liveStatus = ref(null)
 const status = computed(() => liveStatus.value || snapshot.value.status || {})
+const receiptMetrics = computed(() => snapshot.value.status?.metrics)
+const readRows = computed(() => auditReadRows(receiptMetrics.value))
 const placementByRef = computed(() => new Map((selected.value?.adjudication?.placement?.files || []).map(row => [row.ref, row])))
 const placementLabels = {
   expected_associated: '预期入口已关联', target_occupied: '预期入口是另一文件',
@@ -39,6 +43,13 @@ let lastResultsAt = 0
 
 const job = computed(() => status.value.job || {})
 const running = computed(() => job.value.status === 'running')
+const sameTerminal = (live, result) => Boolean(live?.id && live.id === result?.id &&
+  live.status === result.status && live.finished_at === result.finished_at)
+const awaitingResults = computed(() => {
+  const live = liveStatus.value?.job
+  return Boolean(live?.id && live.status !== 'running' && live.status !== 'idle' &&
+    !sameTerminal(live, snapshot.value.status?.job))
+})
 const readOnly = computed(() => status.value.read_only !== false)
 const needsCleanupApproval = computed(() => repairPlan.value?.entries?.some(row => row.cleanup_attributable) && !cleanupApproved.value)
 const stopping = computed(() => running.value && Boolean(job.value.cancel_requested))
@@ -57,7 +68,7 @@ const provenanceLabel = computed(() => ({
   ai_budget_deferred: '本轮智能候选预算已用完，尚未尝试',
   source_incomplete: '源文件尚未读完整'
 }[selected.value?.provenance] || '尚无确认依据'))
-const statusTitle = computed(() => ({
+const statusTitle = computed(() => awaitingResults.value ? '正在同步检查结果' : ({
   running: stopping.value ? '正在停止' : '正在后台检查',
   completed: '检查完成',
   failed: '检查失败',
@@ -84,12 +95,15 @@ async function refresh () {
   try {
     const result = await get('plugin/MediaGovernor/findings')
     if (revision === refreshRevision) {
+      if (awaitingResults.value && !sameTerminal(liveStatus.value.job, result?.status?.job)) return
       snapshot.value = result
       liveStatus.value = null
+      resultSyncError.value = false
       lastResultsAt = Date.now()
     }
   } catch (error) {
-    failure(error, '没有读到媒体治理状态')
+    if (awaitingResults.value) resultSyncError.value = true
+    else failure(error, '没有读到媒体治理状态')
   } finally { refreshing = false }
 }
 
@@ -104,21 +118,24 @@ async function pollAudit () {
     const next = latest.job || {}
     liveStatus.value = latest
     if (next.id !== shown.id) {
-      const history = [...snapshot.value.problems, ...snapshot.value.confirmations, ...snapshot.value.errors, ...(snapshot.value.notices || []), ...(snapshot.value.history || [])]
-      snapshot.value = { status: latest, problems: [], confirmations: [], errors: [], notices: [], normal: [], history }
+      if (next.status === 'running') {
+        const history = [...snapshot.value.problems, ...snapshot.value.confirmations, ...snapshot.value.errors, ...(snapshot.value.notices || []), ...(snapshot.value.history || [])]
+        snapshot.value = { status: latest, problems: [], confirmations: [], errors: [], notices: [], normal: [], history }
+      }
       await refresh()
-    } else if (next.status !== shown.status || (next.status !== 'running' && latest.metrics && !snapshot.value.status?.metrics)
+    } else if (awaitingResults.value || next.status !== shown.status || (next.status !== 'running' && latest.metrics && !snapshot.value.status?.metrics)
       || (next.phase === 'RECONCILING' && next.done !== shown.done && Date.now() - lastResultsAt >= 5000)) {
       await refresh()
     }
   } catch (error) {
-    failure(error, '没有读到媒体治理进度')
+    if (awaitingResults.value) resultSyncError.value = true
+    else failure(error, '没有读到媒体治理进度')
   } finally { polling = false }
 }
 
 async function start (mode) {
   busy.value = true
-  message.value = mode === 'full' ? '正在重新建立完整基线。' : '正在检查当前变动。'
+  message.value = ''
   try {
     await post('plugin/MediaGovernor/audit/start', { mode })
     await refresh()
@@ -287,7 +304,7 @@ function closeDetail () {
 
 onMounted(async () => {
   await refresh()
-  timer = window.setInterval(() => { if (running.value || status.value.readonly_inflight || status.value.queued_rechecks) pollAudit(); refreshPreview() }, 1500)
+  timer = window.setInterval(() => { if (running.value || awaitingResults.value || status.value.readonly_inflight || status.value.queued_rechecks) pollAudit(); refreshPreview() }, 1500)
 })
 onBeforeUnmount(() => { window.clearInterval(timer); refreshRevision++; detailRevision++ })
 </script>
@@ -296,17 +313,17 @@ onBeforeUnmount(() => { window.clearInterval(timer); refreshRevision++; detailRe
   <main class="governor-shell">
     <section class="hero">
       <div>
-        <p class="eyebrow">MediaGovernor 5.1.10 · 只读试用候选</p>
+        <p class="eyebrow">MediaGovernor 5.1.11 · 只读试用候选</p>
         <p v-if="readOnly" class="notice">只读模式：可以检查、确认身份和查看预览，不会执行媒体修复。</p>
         <h1>检查现在，找到真实问题</h1>
         <p class="lead">逐作品比较原文件、当前硬链接和 MoviePilot 应有结果。已经完成的结果会立即保存，关掉页面也不会中断。</p>
       </div>
       <div class="actions">
         <button v-if="running" class="secondary" :disabled="stopping" @click="cancel">{{ stopping ? '正在停止…' : '停止检查' }}</button>
-        <button class="primary" :disabled="busy || running" @click="start('incremental')">检查现在</button>
+        <button class="primary" :disabled="busy || running || awaitingResults" @click="start('incremental')">检查现在</button>
         <details class="advanced">
           <summary>高级操作</summary>
-          <button class="secondary" :disabled="busy || running" @click="start('full')">重建全部基线</button>
+          <button class="secondary" :disabled="busy || running || awaitingResults" @click="start('full')">重建全部基线</button>
           <p>只在首次使用、目录配置改变或诊断时运行。</p>
         </details>
       </div>
@@ -316,20 +333,31 @@ onBeforeUnmount(() => { window.clearInterval(timer); refreshRevision++; detailRe
       <div class="status-line">
         <div>
           <b>{{ statusTitle }}</b>
-          <span>{{ job.current }}</span>
+          <span v-if="!awaitingResults">{{ job.current }}</span>
         </div>
         <strong>{{ job.done || 0 }}/{{ job.total || 0 }}</strong>
       </div>
       <div v-if="running" class="bar"><i :style="{ width: `${progress}%` }" /></div>
       <p v-if="job.error" class="warning">{{ job.error }}</p>
       <p v-if="message" class="notice">{{ message }}</p>
+      <p v-if="awaitingResults" class="notice">{{ resultSyncError ? '最终结果暂未读到，将自动重试。' : '后台任务已结束，正在读取本轮最终结果。' }}下方卡片尚未同步，不作为本轮结论。</p>
       <p v-if="snapshot.coverage?.note" class="notice">核查范围：{{ snapshot.coverage.note }}</p>
       <p v-if="pendingObjects" class="notice">本轮还有 {{ pendingObjects }} 个作品未处理，不能把它们算成正常。</p>
       <p v-if="job.status !== 'idle' && status.discovery_complete === false" class="notice">尚未完成目录发现，未处理作品总数仍未知。</p>
       <p v-if="status.inventory_errors" class="warning">本轮有 {{ status.inventory_errors }} 处目录读取异常，不代表已经查全。</p>
       <p v-if="status.readonly_inflight" class="notice">仍有 {{ status.readonly_inflight }} 个只读调用未退出。停止等待不代表底层请求已结束。</p>
       <p v-if="status.queued_rechecks" class="notice">{{ status.queued_rechecks }} 个局部重查已排队；停止后保留，下一次检查继续处理。</p>
-      <p v-if="status.metrics" class="notice">本轮耗时 {{ Math.round(status.metrics.wall_seconds) }} 秒；任务结束时仍未返回的只读调用 {{ status.metrics.readonly_residual }} 个。</p>
+      <p v-if="receiptMetrics && !awaitingResults" class="notice">本轮耗时 {{ formatAuditSeconds(receiptMetrics.wall_seconds) }}；任务结束时仍未返回的只读调用 {{ receiptMetrics.readonly_residual }} 个。</p>
+      <details v-if="receiptMetrics && !awaitingResults">
+        <summary>查看检查耗时与调用</summary>
+        <p class="notice">清单发现 {{ formatAuditSeconds(receiptMetrics.inventory_seconds) }}；逐项核对与收口 {{ formatAuditSeconds(receiptMetrics.reconciliation_seconds) }}。无记录不表示零耗时。</p>
+        <p v-if="receiptMetrics.pairs?.checked_pairs != null" class="notice">本轮核过 {{ receiptMetrics.pairs.checked_pairs }} 个文件关系候选对；候选对数不是作品或视频数。</p>
+        <p v-for="row in readRows" :key="row.name" class="notice">
+          {{ row.name }}：启动 {{ row.started }}，返回 {{ row.returned }}，异常 {{ row.errors }}，
+          超时 {{ row.deadline }}，无可用槽位 {{ row.rejected }}；累计执行 {{ formatAuditSeconds(row.work) }}，累计派发 {{ formatAuditSeconds(row.dispatch) }}。
+        </p>
+        <p v-if="readRows.length" class="notice">并发调用的累计时间可以重叠，不能相加当成本轮耗时；返回数包含异常返回，超时与最终返回也可重叠。</p>
+      </details>
     </section>
 
     <section class="summary-grid">
