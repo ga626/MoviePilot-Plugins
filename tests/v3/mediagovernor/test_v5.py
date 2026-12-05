@@ -131,7 +131,7 @@ def test_versions_api_and_frontend_contract_are_v5():
     source = PLUGIN.read_text(encoding="utf-8")
     page = PAGE.read_text(encoding="utf-8")
     version = manifest["version"]
-    assert version == package["version"] == "5.1.8"
+    assert version == package["version"] and version.startswith("5.")
     assert next(iter(manifest["history"])) == f"v{version}"
     assert f'plugin_version = "{version}"' in source
     assert f'return "vue", "dist/v{version}/assets"' in source
@@ -146,7 +146,7 @@ def test_versions_api_and_frontend_contract_are_v5():
     assert "正在停止…" in page and "检查已停止" in page
     module = load_plugin_with_host_boundary()
     plugin = module.MediaGovernor(); plugin.init_plugin({"enabled": False})
-    assert plugin.get_render_mode() == ("vue", "dist/v5.1.8/assets")
+    assert plugin.get_render_mode() == ("vue", f"dist/v{version}/assets")
     assert [row["path"] for row in plugin.get_api()] == ["/audit/start", "/audit/status", "/findings", "/objects/{object_id}", "/identity/confirm", "/identity/search", "/repair/{object_id}"]
     assert all(row["auth"] == "bear" for row in plugin.get_api())
 
@@ -182,7 +182,8 @@ def test_real_moviepilot_v3_runtime_constructs_initializes_and_stops_plugin():
         assert callable(list_transfer_history)
         plugin = mediagovernor.MediaGovernor()
         plugin.init_plugin({"enabled": False})
-        assert plugin.get_state() is False and plugin.get_render_mode() == ("vue", "dist/v5.1.8/assets")
+        version = json.loads(MANIFEST.read_text(encoding="utf-8"))["MediaGovernor"]["version"]
+        assert plugin.get_state() is False and plugin.get_render_mode() == ("vue", f"dist/v{version}/assets")
         plugin.stop_service()
     finally:
         configure_chain_runtime_context_provider(None)
