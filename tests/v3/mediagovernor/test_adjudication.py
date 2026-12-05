@@ -67,7 +67,7 @@ def test_explicit_source_id_uses_provider_detail_without_name_search(tmp_path, c
         assert not reason and identity["media_id"] == original["media_id"]
         assert len(adapter.detail_calls) == 1
     elif case == "detail_conflict":
-        assert not identity and reason == "database_detail_conflict"
+        assert not identity and reason == "database_detail_contract"
         assert len(adapter.detail_calls) == 1
     else:
         assert not identity and reason == "source_identifier_ambiguous"

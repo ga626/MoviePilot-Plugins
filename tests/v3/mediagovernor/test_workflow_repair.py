@@ -399,11 +399,11 @@ def test_partial_nested_source_read_is_visible_and_cannot_retire_old_objects(tmp
     assert any(row["kind"] == "read_error" for row in service.findings()["errors"])
 
 
-def test_subtitle_only_container_is_not_ignored():
+def test_subtitle_only_container_is_counted_without_a_work_card():
     top = {"path": "/fixture/download/Subtitles", "type": "dir"}
     subtitle = {"path": "/fixture/download/Subtitles/Film.zh.srt", "type": "file"}
-    groups = G.partition_entries(top, [subtitle], [])
-    assert len(groups) == 1 and groups[0]["entries"] == [subtitle]
+    objects, ignored = G.source_objects(top, [subtitle], {}, complete=True)
+    assert objects == [] and ignored == 1
 
 
 def test_source_replacement_with_same_metadata_invalidates_repair(tmp_path):

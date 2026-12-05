@@ -144,7 +144,8 @@ def test_detail_failure_retains_stage_without_native_fallback_or_raw_body(tmp_pa
     service = G.GovernorService(tmp_path / "state", adapter)
     assert service._resolve_identity(obj, [])[0] == "candidate"
     audit = service._identity_audit(obj["id"])
-    assert audit["reason"] == ("database_error" if mode == "timeout" else "database_detail_conflict")
+    assert audit["reason"] == {"timeout": "database_error", "empty": "database_detail_missing",
+                               "adapter_conflict": "database_detail_contract"}[mode]
     diagnostic = service.ledger.one("SELECT payload_json FROM observations WHERE object_id=? AND kind='identity_diagnostics'", (obj["id"],))["payload_json"]
     assert "source_database" in diagnostic and "DO NOT RETAIN" not in diagnostic
     assert adapter.recognize_calls == adapter.ai_calls == 0
