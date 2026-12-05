@@ -62,8 +62,8 @@ def test_missing_with_alternate_does_not_guess_category_from_path(tmp_path):
     inv.histories = [{"src": obj["entries"][0]["path"], "dest": str(other)}]
     service = G.GovernorService(tmp_path / "state", adapter)
     result = run_scan(service, inv)
-    assert not result["problems"]
-    assert {row["kind"] for row in result["confirmations"]} == {"path_deviation"}
+    assert {row["kind"] for row in result["problems"]} == {"expected_target_missing"}
+    assert not result["confirmations"]
     file = service.detail(obj["id"])["adjudication"]["placement"]["files"][0]
     assert file["expected_missing"] and file["other_associated"] == 1
     assert file["classification"]["status"] == "boundary_unproven"

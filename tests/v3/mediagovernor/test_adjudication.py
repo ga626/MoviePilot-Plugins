@@ -134,8 +134,8 @@ def test_unknown_empty_storage_response_never_becomes_missing(tmp_path):
     assert service.detail(obj["id"])["adjudication"]["physical"]["missing_pairs"] == 0
 
 
-def storage_contract_fixture(tmp_path, *, strict_receipt=True, linked=True):
-    adapter, obj, inv, targets, identity = audit_fixture(tmp_path, linked=linked)
+def storage_contract_fixture(tmp_path, *, strict_receipt=True, linked=True, series=False):
+    adapter, obj, inv, targets, identity = audit_fixture(tmp_path, linked=linked, series=series)
     production = G.MoviePilotAdapter()
 
     def strict(storage, path):
@@ -175,10 +175,11 @@ def test_precise_absence_is_scoped_and_never_an_execution_claim(tmp_path, case):
 
     service = G.GovernorService(tmp_path / "state", adapter)
     result = run_scan(service, inv)
-    assert not result["problems"] and not result["normal"]
+    assert not result["normal"]
+    assert {row["kind"] for row in result["problems"]} == ({"expected_target_missing"} if case == "strict" else set())
     pair = service.detail(obj["id"])["relations"]["pairs"][0]
     assert pair["status"] == {"strict": "missing", "legacy": "unproven", "unmounted": "unproven", "io_error": "read_error"}[case]
-    assert ("expected_target_missing" in {row["kind"] for row in result["confirmations"]}) == (case == "strict")
+    assert "expected_target_missing" not in {row["kind"] for row in result["confirmations"]}
     assert not adapter.rebuild_calls
 
 

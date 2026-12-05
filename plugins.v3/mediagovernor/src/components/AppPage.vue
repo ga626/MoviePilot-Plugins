@@ -296,7 +296,7 @@ onBeforeUnmount(() => { window.clearInterval(timer); refreshRevision++; detailRe
   <main class="governor-shell">
     <section class="hero">
       <div>
-        <p class="eyebrow">MediaGovernor 5.1.8 · 只读试用候选</p>
+        <p class="eyebrow">MediaGovernor 5.1.9 · 只读试用候选</p>
         <p v-if="readOnly" class="notice">只读模式：可以检查、确认身份和查看预览，不会执行媒体修复。</p>
         <h1>检查现在，找到真实问题</h1>
         <p class="lead">逐作品比较原文件、当前硬链接和 MoviePilot 应有结果。已经完成的结果会立即保存，关掉页面也不会中断。</p>
@@ -333,16 +333,16 @@ onBeforeUnmount(() => { window.clearInterval(timer); refreshRevision++; detailRe
     </section>
 
     <section class="summary-grid">
-      <article><strong>{{ snapshot.problems.length }}</strong><span>已经证明的问题</span></article>
+      <article><strong>{{ snapshot.problems.length }}</strong><span>已证实的当前归档问题（不等于历史执行失败）</span></article>
       <article><strong>{{ snapshot.confirmations.length }}</strong><span>尚未确定，需要补充证据</span></article>
       <article><strong>{{ snapshot.errors.length }}</strong><span>读取或预览错误（另有 {{ pendingObjects }} 个未处理）</span></article>
       <article><strong>{{ status.objects || 0 }}</strong><span>当前作品</span></article>
     </section>
 
     <section class="panel">
-      <header><div><p class="eyebrow">发现的问题</p><h2>整理失败和假成功</h2></div><span>{{ snapshot.problems.length }} 项</span></header>
+      <header><div><p class="eyebrow">发现的问题</p><h2>已证实的当前归档差异</h2></div><span>{{ snapshot.problems.length }} 项</span></header>
       <button v-for="item in snapshot.problems" :key="item.id" class="result-row" @click="openItem(item)">
-        <span><b>{{ item.title }}</b><small>{{ item.reason }}</small><small>{{ item.current_job ? '本轮结果' : '保留的上轮结果，尚未本轮复核' }} · {{ item.checked_at || '时间未知' }}</small></span><i>查看证据与修复 →</i>
+        <span><b>{{ item.title }}</b><small>{{ item.reason }}</small><small>{{ item.current_job ? '本轮结果' : '保留的上轮结果，尚未本轮复核' }} · {{ item.checked_at || '时间未知' }}</small></span><i>查看证据 →</i>
       </button>
       <p v-if="!snapshot.problems.length" class="empty">{{ running ? '已完成的作品还没有形成问题。' : hasResults ? '当前没有已经证明的问题。' : '点击“检查现在”开始。' }}</p>
     </section>

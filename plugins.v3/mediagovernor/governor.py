@@ -41,7 +41,7 @@ MAX_TREE_NODES = 100000
 MAX_AI_BATCHES_PER_JOB = 8
 PREVIEW_REVISION = "exact-file-reconciliation-v8-file-evidence"
 CANDIDATE_RETRY_SECONDS = 3600
-IDENTITY_AUDIT_REVISION = "source-database-v6-explicit-coverage"
+IDENTITY_AUDIT_REVISION = "source-database-v7-search-consensus"
 MAX_IDENTITY_CANDIDATES = 64
 MAX_IDENTITY_DETAILS = 3
 MAX_IDENTITY_QUERIES = 3
@@ -365,6 +365,16 @@ def media_aliases(data: dict[str, Any]) -> list[str]:
     return list(dict.fromkeys(value.strip()[:160] for value in values if isinstance(value, str) and value.strip()))[:64]
 
 
+def merge_search_identity(rows: list[dict[str, Any]]) -> tuple[dict[str, Any], bool]:
+    """同编号搜索记录的顺序不是真值；有冲突的年份必须回详情，不能提前筛掉。"""
+    representative = min(rows, key=lambda row: (not bool(row.get("title")), not bool(row.get("original_title")),
+                                                 json_text(row, sort_keys=True)))
+    years = {str(row["year"]) for row in rows if row.get("year")}
+    aliases = set().union(*(set(media_aliases(row)) for row in rows))
+    return {**representative, "year": next(iter(years)) if len(years) == 1 else "",
+            "aliases": sorted(aliases, key=lambda value: (value.casefold(), value))[:64]}, len(years) > 1
+
+
 def user_confirmed(identity: dict[str, Any] | None) -> bool:
     return bool(identity and identity.get("state") == "confirmed" and identity.get("provenance") == "user_confirmed")
 
@@ -412,7 +422,11 @@ def source_identity_evidence(obj: dict[str, Any]) -> tuple[dict[str, Any], str]:
         return {}, "source_ambiguous"
     hint = digest["title_hints"][0]["hint"] if digest["title_hints"] else ""
     episodes = [row.get("episode") is not None for row in parsed]
-    if all(episodes):
+    # 每个文件都有季度/集号上下文时，可先确认作品类型；缺具体集号
+    # 是映射层的缺口，不需要把整包作品身份退回。没有任何剧集上下文的
+    # 文件仍不擅自并入电视剧。
+    series_context = all(row.get("episode") is not None or row.get("season") is not None for row in parsed)
+    if all(episodes) or (series_context and not any(row.get("part") for row in parsed)):
         mtype = "tv"
     elif not any(episodes) and all(row.get("season") is None for row in parsed) and (len(files) == 1 or (
             all(row.get("part") for row in parsed) and len({row["part"] for row in parsed}) == len(files))):
@@ -442,7 +456,8 @@ def source_identity_evidence(obj: dict[str, Any]) -> tuple[dict[str, Any], str]:
             "year_sources": [{"value": year, "role": "season_or_first_air_year" if mtype == "tv" else "work_year"} for year in sorted(years)],
             "live_action_context": any(row.get("live_action_context") for row in parsed) or (shared_context and bool(root.get("live_action_context"))),
             "year": next(iter(years)) if len(years) == 1 else "", "years": sorted(years), "media_type": mtype,
-            "mapping_review": bool(digest["episode_mapping_review"]),
+            "mapping_review": bool(digest["episode_mapping_review"]) or (mtype == "tv" and
+                any(row.get("season") is None or row.get("episode") is None for row in parsed)),
             "seasons": sorted({int(row["season"]) for row in parsed if row.get("season") is not None}) if mtype == "tv" else []}, ""
 
 
@@ -622,23 +637,28 @@ def container_names(files: list[dict[str, Any]]) -> list[dict[str, Any]]:
     它不是作品身份证明；预览层须把推断显式传给官方并核对目标才算映射通过。
     """
     parsed = [dict(parsed_name(item_name(row))) for row in files]
-    anchors: dict[str, list[int]] = {}
+    anchors: dict[str, set[tuple[int, int]]] = {}
+    unknown_season_hints = set()
     for value in parsed:
         if value.get("episode") is not None:
             for hint in value.get("hints") or [value.get("hint")]:
                 if hint:
-                    anchors.setdefault(hint, []).append(int(value.get("season") if value.get("season") is not None else 1))
+                    if value.get("season") is None:
+                        unknown_season_hints.add(hint)
+                    else:
+                        anchors.setdefault(hint, set()).add((int(value["season"]), int(value["episode"])))
     for row, value in zip(files, parsed):
         if value.get("episode") is not None or value.get("year"):
             continue
         matches = []
-        for hint, anchor_seasons in anchors.items():
-            if len(anchor_seasons) < 2 or len(set(anchor_seasons)) != 1:
+        for hint, anchor_episodes in anchors.items():
+            anchor_seasons = {season for season, _ in anchor_episodes}
+            if hint in unknown_season_hints or len(anchor_episodes) < 2 or len(anchor_seasons) != 1:
                 continue
             prefix = r"[ ._-]+".join(re.escape(part) for part in hint.split())
             match = re.match(r"^" + prefix + r"[ ._-]+(\d{1,3})[ ._-]+", item_name(row), re.IGNORECASE)
             if match and 0 < int(match[1]) < 1000:
-                matches.append((hint, int(match[1]), anchor_seasons[0]))
+                matches.append((hint, int(match[1]), next(iter(anchor_seasons))))
         if len(matches) == 1:
             value.update(hint=matches[0][0], hints=[matches[0][0]], episode=matches[0][1], season=matches[0][2], parsed=True, mapping_inferred=True)
     return parsed
@@ -648,7 +668,7 @@ def evidence_digest(obj: dict[str, Any]) -> dict[str, Any]:
     """扫描全量本地清单再归纳；不向模型发送路径、历史或原始文件名列表。"""
     families: dict[str, dict[str, Any]] = {}
     years: dict[str, int] = {}
-    seasons: dict[int, set[int]] = {}
+    seasons: dict[int | None, set[int]] = {}
     files = [row for row in obj.get("entries") or [] if is_media_file(row) and not is_sample(row)]
     unknown = 0
     variants = []
@@ -667,7 +687,7 @@ def evidence_digest(obj: dict[str, Any]) -> dict[str, Any]:
         for year in [parsed["year"]] if parsed.get("year") else []:
             years[year] = years.get(year, 0) + 1
         if parsed.get("episode") is not None:
-            season, episode = int(parsed.get("season") if parsed.get("season") is not None else 1), int(parsed["episode"])
+            season, episode = (None if parsed.get("season") is None else int(parsed["season"])), int(parsed["episode"])
             end = int(parsed.get("episode_end") or episode)
             seasons.setdefault(season, set()).update(range(episode, min(end, episode + 500) + 1))
     ordered = sorted(families.values(), key=lambda row: (-row["count"], row["hint"].casefold()))
@@ -678,7 +698,8 @@ def evidence_digest(obj: dict[str, Any]) -> dict[str, Any]:
         "file_count": len(files), "title_hints": [{**row, "refs": row["refs"][:2]} for row in hints], "title_family_count": len(families),
         "title_variants": list(dict.fromkeys(variants))[:24],
         "years": dict(sorted(years.items())[:12]),
-        "episode_shapes": [{"season": season, "count": len(values), "min": min(values), "max": max(values)} for season, values in sorted(seasons.items())[:12]],
+        "episode_shapes": [{"season": season, "count": len(values), "min": min(values), "max": max(values)}
+                           for season, values in sorted(seasons.items(), key=lambda item: (item[0] is None, item[0] or 0))[:12]],
         "membership_review_required": len(families) > 1 and unknown == 0,
         "parse_unresolved": unknown, "overflow": len(ordered) > 10 or len(years) > 12 or len(seasons) > 12,
         "episode_mapping_review": any(value.get("mapping_inferred") for value in parsed_rows),
@@ -1854,9 +1875,9 @@ class GovernorService:
                     queries = list(dict.fromkeys([f"{queries[0]} {context}", *queries]))
                 # 查询有上限，但不丢掉剩余标题证据；详情仍必须解释全部组。
                 queries = queries[:MAX_IDENTITY_QUERIES]
-                collected: dict[str, dict[str, Any]] = {}
+                collected: dict[str, list[dict[str, Any]]] = defaultdict(list)
                 if explicit_id:
-                    collected[identity_key(explicit_id)] = explicit_id
+                    collected[identity_key(explicit_id)].append(explicit_id)
                     queries = []
                     funnel["seed"] = {"role": "explicit_source_id", "key": identity_key(explicit_id)}
                 query_errors = 0
@@ -1878,13 +1899,11 @@ class GovernorService:
                     for row in rows or []:
                         if identity_key(row):
                             key = identity_key(row)
-                            projected = public_identity(row)
-                            if key in collected:
-                                projected["aliases"] = list(dict.fromkeys([*media_aliases(collected[key]), *media_aliases(projected)]))[:64]
-                            collected[key] = projected
+                            collected[key].append(public_identity(row))
                     if len(collected) > MAX_IDENTITY_CANDIDATES:
                         break
-                candidates = list(collected.values())
+                grouped = {key: merge_search_identity(rows) for key, rows in collected.items()}
+                candidates = [row for row, _ in grouped.values()]
                 overflow = len(candidates) > MAX_IDENTITY_CANDIDATES
                 def search_priority(candidate):
                     aliases = {title_key(name) for name in media_aliases(candidate)}
@@ -1906,6 +1925,8 @@ class GovernorService:
                     trace = {"key": identity_key(candidate), "media_type": candidate_type, "year": candidate.get("year"),
                              "search_title_match": source_matches_database(evidence, candidate),
                              "excluded": excluded, "detail": "excluded" if excluded else "not_checked"}
+                    if grouped[identity_key(candidate)][1]:
+                        trace["search_year_conflict"] = True
                     funnel["candidates"].append(trace)
                     if not excluded:
                         plausible.append((candidate, trace))
@@ -2394,8 +2415,8 @@ class GovernorService:
             audit = identity_audit if identity_audit is not None else self._identity_audit(obj["id"])
             reason = AUDIT_REASONS.get(audit.get("reason"), "尚未取得可用的源文件与数据库核验结果；候选不是最终答案")
             findings.append({"kind": "identity_confirmation", "reason": reason, "evidence": {"candidate_count": 0, "audit_reason": audit.get("reason")}})
-            if inventory.library and not inventory.library.get("complete"):
-                findings.append({"kind": "relation_confirmation", "reason": "媒体库本轮没有读完整，已找到的关联保留，其余尚未确定", "evidence": receipt})
+            # 候选库是否来自本轮全量是全局范围说明，由 findings.coverage 展示。
+            # 不为每个身份待定对象重复产生一张卡，也不覆盖原盘不支持的原因。
             if any(pair.get("status") == "read_error" for pair in receipt.get("pairs", [])):
                 findings.append({"kind": "read_error", "reason": "部分物理关系读取失败，已核对结果保留", "evidence": {"stage": "physical"}})
             return findings
@@ -2420,6 +2441,8 @@ class GovernorService:
         manual_changes = 0
         native_missing = 0
         exact_missing = 0
+        exact_missing_with_alternate = 0
+        exact_missing_comparisons = []
         rule_changes = 0
         path_deviations = 0
         extras = occupied = 0
@@ -2500,6 +2523,14 @@ class GovernorService:
             if status == "rule_change":
                 rule_changes += file["rule_changes"]
                 continue
+            if (status in {"expected_missing", "missing_with_alternate"} and file["absence_scope"] == "exact_target"
+                    and (not partial_targets or validation.get("summary_success") is True)):
+                # 独立逐文件事实：确切预期位置缺失可报告，另有入口不是历史失败，
+                # 其他文件没有目标也不抹掉这条已验证的当前差异。
+                exact_missing += 1
+                exact_missing_with_alternate += int(status == "missing_with_alternate")
+                exact_missing_comparisons.append(comparisons[-1])
+                continue
             if status == "missing_with_alternate":
                 path_deviations += 1
                 continue
@@ -2514,9 +2545,6 @@ class GovernorService:
             # 分别保留已证实的其他入口和当前预期缺失，不能据此推断历史执行。
             if not expected_pair or expected_pair["status"] in {"pending", "unsupported", "unproven", "read_error"}:
                 unproven += int(not expected_pair)
-                continue
-            if expected_pair["status"] == "missing" and expected_pair.get("absence_scope") == "exact_target":
-                exact_missing += int(not wrong)
                 continue
             if current_history and bool(current_history.get("status")) and not wrong:
                 manual_changes += 1
@@ -2537,8 +2565,10 @@ class GovernorService:
             findings.append({"kind": "additional_entrance", "reason": f"预期入口已核对，另见 {extras} 对关联入口；不代表错分类或可清理", "evidence": {"count": extras}})
         expected_missing = [row for row in comparisons if row["expected_relation"] == "missing"]
         if exact_missing:
-            findings.append({"kind": "expected_target_missing", "reason": f"确认 {exact_missing} 个官方预期入口当前缺失；未据此断言全库未整理",
-                             "evidence": {"comparisons": comparisons, "scope": "exact_target", "past_execution": "unknown"}})
+            alternative_note = f"；其中 {exact_missing_with_alternate} 个源已证实在别处有关联，具体分类原因尚需核实" if exact_missing_with_alternate else ""
+            findings.append({"kind": "expected_target_missing", "reason": f"确认 {exact_missing} 个官方预期入口当前缺失{alternative_note}；未据此断言全库未整理",
+                             "evidence": {"comparisons": exact_missing_comparisons, "scope": "exact_target",
+                                          "with_alternate": exact_missing_with_alternate, "past_execution": "unknown"}})
         if native_missing and not any(row["kind"] == "native_failure" for row in findings):
             findings.append({"kind": "native_failure", "reason": f"当前官方预期的 {native_missing} 个入口缺失，且没有发现已证实的其他入口；这只说明当前入口缺失，不代表过去原生执行失败", "evidence": {"comparisons": comparisons, "past_execution": "unknown", "fact": "expected_target_missing_not_historical_failure"}})
         if manual_changes:
@@ -2916,9 +2946,9 @@ class GovernorService:
                    "checked_at": row["updated_at"], "current_job": bool(job_id and checked.get(row["object_id"]) == job_id)} for row in rows]
         history = [row for row in public if not row["current_job"]]
         public = [row for row in public if row["current_job"]]
-        problems = [row for row in public if row["kind"] in {"native_failure", "false_success", "target_occupied"}]
+        problems = [row for row in public if row["kind"] in {"native_failure", "false_success", "target_occupied", "expected_target_missing"}]
         notices = [row for row in public if row["kind"] == "additional_entrance"]
-        confirmations = [row for row in public if row["kind"] in {"identity_confirmation", "manual_change", "relation_confirmation", "mapping_confirmation", "rule_change", "path_deviation", "expected_target_missing"}]
+        confirmations = [row for row in public if row["kind"] in {"identity_confirmation", "manual_change", "relation_confirmation", "mapping_confirmation", "rule_change", "path_deviation"}]
         errors = [row for row in public if row["kind"] in {"read_error", "preview_error", "preview_unresolved"}]
         normal = []
         snapshots = {row["object_id"]: json.loads(row["payload_json"]) for row in self.ledger.query("SELECT object_id,payload_json FROM observations WHERE kind='adjudication_v1'")}
