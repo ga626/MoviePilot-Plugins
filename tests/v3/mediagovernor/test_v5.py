@@ -131,7 +131,7 @@ def test_versions_api_and_frontend_contract_are_v5():
     source = PLUGIN.read_text(encoding="utf-8")
     page = PAGE.read_text(encoding="utf-8")
     version = manifest["version"]
-    assert version == package["version"] == "5.1.7"
+    assert version == package["version"] == "5.1.8"
     assert next(iter(manifest["history"])) == f"v{version}"
     assert f'plugin_version = "{version}"' in source
     assert f'return "vue", "dist/v{version}/assets"' in source
@@ -146,7 +146,7 @@ def test_versions_api_and_frontend_contract_are_v5():
     assert "正在停止…" in page and "检查已停止" in page
     module = load_plugin_with_host_boundary()
     plugin = module.MediaGovernor(); plugin.init_plugin({"enabled": False})
-    assert plugin.get_render_mode() == ("vue", "dist/v5.1.7/assets")
+    assert plugin.get_render_mode() == ("vue", "dist/v5.1.8/assets")
     assert [row["path"] for row in plugin.get_api()] == ["/audit/start", "/audit/status", "/findings", "/objects/{object_id}", "/identity/confirm", "/identity/search", "/repair/{object_id}"]
     assert all(row["auth"] == "bear" for row in plugin.get_api())
 
@@ -182,7 +182,7 @@ def test_real_moviepilot_v3_runtime_constructs_initializes_and_stops_plugin():
         assert callable(list_transfer_history)
         plugin = mediagovernor.MediaGovernor()
         plugin.init_plugin({"enabled": False})
-        assert plugin.get_state() is False and plugin.get_render_mode() == ("vue", "dist/v5.1.7/assets")
+        assert plugin.get_state() is False and plugin.get_render_mode() == ("vue", "dist/v5.1.8/assets")
         plugin.stop_service()
     finally:
         configure_chain_runtime_context_provider(None)
@@ -360,7 +360,7 @@ def test_one_object_failure_does_not_abort_later_objects(tmp_path):
     objects = [{"id": value, "label": value, "fingerprint": value, "root": {"path": f"/fixture/{value}"}, "entries": [], "complete": True} for value in ("bad", "good")]
     service._discover = lambda job_id: G.Inventory(objects, [], [], [])
     seen = []
-    def process(job_id, obj, inv, resolved=None, force_preview=False):
+    def process(job_id, obj, inv, resolved=None, force_preview=False, observations=None):
         seen.append(obj["id"])
         if obj["id"] == "bad": raise RuntimeError("boom")
         service.ledger.replace_findings(obj["id"], [])
@@ -546,7 +546,9 @@ def test_incomplete_inventory_never_resolves_previous_findings(tmp_path):
     service._discover = lambda job_id: G.Inventory([], [], [], [{"path": "/fixture/download", "error": "unreadable"}])
     job = service.ledger.begin_job("incremental")
     service._run(job, "incremental", None)
-    assert service.findings()["problems"][0]["title"] == "Old"
+    result = service.findings()
+    assert not result["problems"]
+    assert result["history"][0]["title"] == "Old" and not result["history"][0]["current_job"]
 
 
 def test_clean_empty_inventory_resolves_removed_objects(tmp_path):
@@ -568,10 +570,13 @@ def test_preview_is_cached_but_target_existence_is_rechecked(tmp_path):
     service.ledger.upsert_object(obj); service.ledger.save_identity("one", "confirmed", "fp", identity, [identity], "user_confirmed")
     adapter.preview_value = {"summary": {"total": 1, "success": 1, "failed": 0}, "items": [{"source": obj["entries"][0]["path"], "target": "/fixture/library/movie/Film/Film.mkv", "target_storage": "local", "success": True}]}
     inv = G.Inventory([obj], [{"path": "/fixture/library/movie", "name": "电影"}], [], [])
-    service._process("job", obj, inv); service._process("job", obj, inv)
+    service._discover = lambda job_id: inv
+    for _ in range(2):
+        job = service.ledger.begin_job("incremental")
+        service._run(job, "incremental", None)
     assert adapter.preview_calls == 1
     assert service.findings()["confirmations"][0]["kind"] == "relation_confirmation"
-    service._process("job", obj, inv, force_preview=True)
+    service._process(job, obj, inv, force_preview=True)
     assert adapter.preview_calls == 2
 
 

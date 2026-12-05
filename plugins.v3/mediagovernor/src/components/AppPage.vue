@@ -21,18 +21,29 @@ const mappingFormat = ref('')
 const mappingOffset = ref('')
 const filePage = ref(0)
 const visibleFiles = computed(() => (selected.value?.files || []).slice(filePage.value * 100, (filePage.value + 1) * 100))
+const liveStatus = ref(null)
+const status = computed(() => liveStatus.value || snapshot.value.status || {})
+const placementByRef = computed(() => new Map((selected.value?.adjudication?.placement?.files || []).map(row => [row.ref, row])))
+const placementLabels = {
+  expected_associated: '预期入口已关联', target_occupied: '预期入口是另一文件',
+  misplaced: '已查到明确错放', rule_change: '另有旧规则入口',
+  missing_with_alternate: '预期入口缺失，另处有关联', expected_missing: '预期入口缺失',
+  mapping_pending: '季集待核，保留文件关系', not_checked: '尚无可核对目标', unproven: '预期入口未证实'
+}
 let timer = null
 let refreshRevision = 0
 let detailRevision = 0
 let refreshing = false
+let polling = false
+let lastResultsAt = 0
 
-const job = computed(() => snapshot.value.status?.job || {})
+const job = computed(() => status.value.job || {})
 const running = computed(() => job.value.status === 'running')
-const readOnly = computed(() => snapshot.value.status?.read_only !== false)
+const readOnly = computed(() => status.value.read_only !== false)
 const needsCleanupApproval = computed(() => repairPlan.value?.entries?.some(row => row.cleanup_attributable) && !cleanupApproved.value)
 const stopping = computed(() => running.value && Boolean(job.value.cancel_requested))
 const progress = computed(() => job.value.total ? Math.round((job.value.done || 0) * 100 / job.value.total) : 0)
-const pendingObjects = computed(() => snapshot.value.status?.pending_objects || 0)
+const pendingObjects = computed(() => status.value.pending_objects || 0)
 const hasResults = computed(() => snapshot.value.problems.length + snapshot.value.confirmations.length + snapshot.value.errors.length + (snapshot.value.normal?.length || 0) > 0)
 const identityReady = computed(() => ['confirmed', 'verified'].includes(selected.value?.identity_state))
 const provenanceLabel = computed(() => ({
@@ -72,10 +83,37 @@ async function refresh () {
   const revision = ++refreshRevision
   try {
     const result = await get('plugin/MediaGovernor/findings')
-    if (revision === refreshRevision) snapshot.value = result
+    if (revision === refreshRevision) {
+      snapshot.value = result
+      liveStatus.value = null
+      lastResultsAt = Date.now()
+    }
   } catch (error) {
     failure(error, '没有读到媒体治理状态')
   } finally { refreshing = false }
+}
+
+async function pollAudit () {
+  if (polling || refreshing) return
+  polling = true
+  const revision = refreshRevision
+  try {
+    const latest = await get('plugin/MediaGovernor/audit/status')
+    if (revision !== refreshRevision) return
+    const shown = snapshot.value.status?.job || {}
+    const next = latest.job || {}
+    liveStatus.value = latest
+    if (next.id !== shown.id) {
+      const history = [...snapshot.value.problems, ...snapshot.value.confirmations, ...snapshot.value.errors, ...(snapshot.value.notices || []), ...(snapshot.value.history || [])]
+      snapshot.value = { status: latest, problems: [], confirmations: [], errors: [], notices: [], normal: [], history }
+      await refresh()
+    } else if (next.status !== shown.status || (next.status !== 'running' && latest.metrics && !snapshot.value.status?.metrics)
+      || (next.phase === 'RECONCILING' && next.done !== shown.done && Date.now() - lastResultsAt >= 5000)) {
+      await refresh()
+    }
+  } catch (error) {
+    failure(error, '没有读到媒体治理进度')
+  } finally { polling = false }
 }
 
 async function start (mode) {
@@ -249,7 +287,7 @@ function closeDetail () {
 
 onMounted(async () => {
   await refresh()
-  timer = window.setInterval(() => { if (running.value || snapshot.value.status?.readonly_inflight) refresh(); refreshPreview() }, 1500)
+  timer = window.setInterval(() => { if (running.value || status.value.readonly_inflight || status.value.queued_rechecks) pollAudit(); refreshPreview() }, 1500)
 })
 onBeforeUnmount(() => { window.clearInterval(timer); refreshRevision++; detailRevision++ })
 </script>
@@ -258,7 +296,7 @@ onBeforeUnmount(() => { window.clearInterval(timer); refreshRevision++; detailRe
   <main class="governor-shell">
     <section class="hero">
       <div>
-        <p class="eyebrow">MediaGovernor 5.1.7 · 只读试用候选</p>
+        <p class="eyebrow">MediaGovernor 5.1.8 · 只读试用候选</p>
         <p v-if="readOnly" class="notice">只读模式：可以检查、确认身份和查看预览，不会执行媒体修复。</p>
         <h1>检查现在，找到真实问题</h1>
         <p class="lead">逐作品比较原文件、当前硬链接和 MoviePilot 应有结果。已经完成的结果会立即保存，关掉页面也不会中断。</p>
@@ -287,17 +325,18 @@ onBeforeUnmount(() => { window.clearInterval(timer); refreshRevision++; detailRe
       <p v-if="message" class="notice">{{ message }}</p>
       <p v-if="snapshot.coverage?.note" class="notice">核查范围：{{ snapshot.coverage.note }}</p>
       <p v-if="pendingObjects" class="notice">本轮还有 {{ pendingObjects }} 个作品未处理，不能把它们算成正常。</p>
-      <p v-if="job.status !== 'idle' && snapshot.status?.discovery_complete === false" class="notice">尚未完成目录发现，未处理作品总数仍未知。</p>
-      <p v-if="snapshot.status?.inventory_errors" class="warning">本轮有 {{ snapshot.status.inventory_errors }} 处目录读取异常，不代表已经查全。</p>
-      <p v-if="snapshot.status?.readonly_inflight" class="notice">仍有 {{ snapshot.status.readonly_inflight }} 个只读调用未退出。停止等待不代表底层请求已结束。</p>
-      <p v-if="snapshot.status?.queued_rechecks" class="notice">{{ snapshot.status.queued_rechecks }} 个局部重查已排队；停止后保留，下一次检查继续处理。</p>
+      <p v-if="job.status !== 'idle' && status.discovery_complete === false" class="notice">尚未完成目录发现，未处理作品总数仍未知。</p>
+      <p v-if="status.inventory_errors" class="warning">本轮有 {{ status.inventory_errors }} 处目录读取异常，不代表已经查全。</p>
+      <p v-if="status.readonly_inflight" class="notice">仍有 {{ status.readonly_inflight }} 个只读调用未退出。停止等待不代表底层请求已结束。</p>
+      <p v-if="status.queued_rechecks" class="notice">{{ status.queued_rechecks }} 个局部重查已排队；停止后保留，下一次检查继续处理。</p>
+      <p v-if="status.metrics" class="notice">本轮耗时 {{ Math.round(status.metrics.wall_seconds) }} 秒；任务结束时仍未返回的只读调用 {{ status.metrics.readonly_residual }} 个。</p>
     </section>
 
     <section class="summary-grid">
       <article><strong>{{ snapshot.problems.length }}</strong><span>已经证明的问题</span></article>
       <article><strong>{{ snapshot.confirmations.length }}</strong><span>尚未确定，需要补充证据</span></article>
       <article><strong>{{ snapshot.errors.length }}</strong><span>读取或预览错误（另有 {{ pendingObjects }} 个未处理）</span></article>
-      <article><strong>{{ snapshot.status.objects || 0 }}</strong><span>当前作品</span></article>
+      <article><strong>{{ status.objects || 0 }}</strong><span>当前作品</span></article>
     </section>
 
     <section class="panel">
@@ -314,6 +353,19 @@ onBeforeUnmount(() => { window.clearInterval(timer); refreshRevision++; detailRe
         <span><b>{{ item.title }}</b><small>{{ item.reason }}</small></span><i>查看核对依据 →</i>
       </button>
     </section>
+
+    <section v-if="snapshot.notices?.length" class="panel">
+      <header><h2>另有入口（不是故障）</h2><span>{{ snapshot.notices.length }} 项</span></header>
+      <button v-for="item in snapshot.notices" :key="item.id" class="result-row" @click="openItem(item)">
+        <span><b>{{ item.title }}</b><small>{{ item.reason }}</small></span>
+      </button>
+    </section>
+    <details v-if="snapshot.history?.length" class="panel">
+      <summary>以前的结果（{{ snapshot.history.length }} 项，没有在本轮复核）</summary>
+      <button v-for="item in snapshot.history" :key="item.id" class="result-row" @click="openItem(item)">
+        <span><b>{{ item.title }}</b><small>{{ item.reason }}</small></span>
+      </button>
+    </details>
 
     <section class="panel review-panel">
       <header><div><p class="eyebrow">尚未确定</p><h2>身份歧义或待补充证据</h2></div><span>{{ snapshot.confirmations.length }} 项</span></header>
@@ -357,6 +409,13 @@ onBeforeUnmount(() => { window.clearInterval(timer); refreshRevision++; detailRe
           <p class="notice">已证实同对象 {{ selected.adjudication.physical?.same_object_pairs || 0 }} 对，其中独立硬链接已核 {{ selected.adjudication.physical?.verified_pairs || 0 }} 对。公开接口不能区分软链接或路径别名时，不扩大结论。</p>
           <p class="notice">预期位置已关联 {{ selected.adjudication.physical?.expected_associated || 0 }} 项，明确缺失 {{ selected.adjudication.physical?.expected_missing || 0 }} 项，另处已关联 {{ selected.adjudication.physical?.other_associated || 0 }} 对。目标缺失不代表全库没有整理。</p>
           <p v-if="selected.adjudication.mapping?.per_file?.length" class="notice">逐文件季集：已核 {{ mappingCounts(selected.adjudication.mapping).complete }} 项，冲突 {{ mappingCounts(selected.adjudication.mapping).conflict }} 项，待查 {{ mappingCounts(selected.adjudication.mapping).pending }} 项，不适用 {{ mappingCounts(selected.adjudication.mapping).notApplicable }} 项。一项冲突不撤回其他文件的结果。</p>
+          <details v-if="placementByRef.size">
+            <summary>逐文件归档核对（{{ placementByRef.size }} 项）</summary>
+            <p v-for="file in visibleFiles.filter(row => placementByRef.has(row.ref))" :key="file.ref">
+              {{ file.name }}：{{ placementLabels[placementByRef.get(file.ref).status] }}；另有关联 {{ placementByRef.get(file.ref).other_associated }} 个
+            </p>
+            <div v-if="selected.files.length > 100"><button class="secondary" :disabled="filePage === 0" @click="filePage--">上一页</button> 第 {{ filePage + 1 }} 页 <button class="secondary" :disabled="(filePage + 1) * 100 >= selected.files.length" @click="filePage++">下一页</button></div>
+          </details>
           <p v-if="selected.query_extraction?.status !== 'not_requested'" class="notice">AI 搜索词提取：{{ ({ queries: '已提取搜索词，不代表数据库验证通过', empty: '无可提取线索', unsupported: '公开能力不支持', timeout: '已超时', error: '调用错误', format_error: '输出格式或片段不合规', authentication_error: '密钥认证失败', permission_error: '没有访问权限', rate_limited: '服务商限流', request_rejected: '协议或参数被拒绝', endpoint_or_model_unavailable: '接口或模型不存在', network_error: '网络连接失败', budget_deferred: '本轮预算用完，尚未尝试' })[selected.query_extraction?.status] || '尚未请求' }}。模型只提供搜索线索，不决定身份。</p>
         </section>
         <p v-if="selected.identity_state === 'verified'" class="notice">数据库核验时间：{{ selected.identity_audit?.checked_at || '未知' }}。缓存绑定当前源指纹与核验策略，最长复用 24 小时；文件变化或核验失效后会重新检查。</p>

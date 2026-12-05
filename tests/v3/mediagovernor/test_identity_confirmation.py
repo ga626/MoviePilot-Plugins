@@ -63,7 +63,8 @@ def test_old_automatic_confirmation_and_its_repair_plan_are_invalidated_on_resta
     service = G.GovernorService(tmp_path / "state", adapter)
     result = service.findings()
     assert not result["problems"]
-    assert [row["kind"] for row in result["confirmations"]] == ["identity_confirmation"]
+    assert not result["confirmations"]
+    assert [row["kind"] for row in result["history"]] == ["identity_confirmation"]
     detail = service.detail(obj["id"])
     assert detail["identity_state"] == "candidate" and detail["identity"] == {}
     assert detail["candidates"] == [old]

@@ -5,7 +5,7 @@ import re
 import unicodedata
 from typing import Any, NamedTuple
 
-REVISION = "independent-evidence-v2-placement"
+REVISION = "independent-evidence-v3-file-placement"
 QUERY_REVISION = "source-span-query-v1"
 MAPPING_KEYS = ("season", "episode_group", "epformat", "offset")
 
@@ -80,10 +80,46 @@ def associated(pair):
     )
 
 
+def file_placement(*, ref, target_ref=None, expected=None, alternatives=(), mapping="not_checked",
+                   policy="not_checked", covered=False):
+    """只投影当前文件事实；其他入口不是独立硬链接或历史成功的证明。"""
+    expected = expected or {}
+    linked = associated(expected)
+    missing = expected.get("status") == "missing"
+    different = expected.get("present") is True and expected.get("different_object") is True
+    alternate = [row for row in alternatives if row.get("associated")]
+    rule_change = sum(bool(row.get("rule_change")) for row in alternate)
+    conflicts = list(dict.fromkeys(row["conflict"] for row in alternate if row.get("conflict") and not row.get("rule_change")))
+    if not target_ref or policy in {"conflict", "not_checked"}:
+        status = "not_checked"
+    elif mapping not in {"complete", "not_applicable"}:
+        status = "mapping_pending"
+    elif conflicts:
+        status = "misplaced"
+    elif linked:
+        status = "expected_associated"
+    elif different:
+        status = "target_occupied"
+    elif missing and rule_change:
+        status = "rule_change"
+    elif missing and alternate:
+        status = "missing_with_alternate"
+    elif missing:
+        status = "expected_missing"
+    else:
+        status = "unproven"
+    return {"ref": ref, "target_ref": target_ref, "status": status, "mapping": mapping, "policy": policy,
+            "expected_present": expected.get("present"), "expected_associated": linked,
+            "expected_missing": missing, "absence_scope": expected.get("absence_scope"),
+            "expected_relation": expected.get("status") or "pending", "other_associated": len(alternate),
+            "alternatives": alternate, "conflicts": conflicts, "rule_changes": rule_change,
+            "candidate_scope_complete": bool(covered), "historical_execution": "unknown"}
+
+
 def physical_state(receipt):
     coverage = receipt.get("coverage", {})
     pairs = receipt.get("pairs", [])
-    statuses = ["associated" if associated(pair) else pair.get("status") for pair in pairs]
+    statuses = ["associated" if associated(pair) else "different_object" if pair.get("different_object") else pair.get("status") for pair in pairs]
     reasons = []
     if coverage.get("pending_pairs") or not coverage.get("candidate_discovery_complete", True):
         reasons.append("physical_not_checked_completely")
@@ -120,7 +156,7 @@ def build_snapshot(*, identity, mapping, physical, policy, findings, basis, job_
         blocked.append("policy_not_verified")
     if physical.get("status") != "complete":
         blocked.append("physical_not_verified")
-    blocked.extend(row["kind"] for row in findings)
+    blocked.extend(row["kind"] for row in findings if row["kind"] != "additional_entrance")
     return {"schema_version": REVISION, "basis": basis, "job_id": job_id, "checked_at": checked_at,
             "identity": identity, "mapping": mapping, "physical": physical, "policy": policy,
             "eligibility": {"readonly_preview_allowed": source_complete and identity.get("decision") in {"verified", "confirmed"},
