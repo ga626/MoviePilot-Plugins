@@ -41,9 +41,10 @@ MAX_TREE_NODES = 100000
 MAX_AI_BATCHES_PER_JOB = 8
 PREVIEW_REVISION = "exact-file-reconciliation-v8-file-evidence"
 CANDIDATE_RETRY_SECONDS = 3600
-IDENTITY_AUDIT_REVISION = "source-database-v7-search-consensus"
+IDENTITY_AUDIT_REVISION = "source-database-v8-candidate-evidence"
 MAX_IDENTITY_CANDIDATES = 64
 MAX_IDENTITY_DETAILS = 3
+IDENTITY_FOLLOWUP_TIMEOUT_SECONDS = 4
 MAX_IDENTITY_QUERIES = 3
 IDENTITY_AUDIT_SECONDS = 86400
 AUDIT_REASONS = {
@@ -59,8 +60,11 @@ AUDIT_REASONS = {
     "source_title_unresolved": "只有未分类的弱名称线索，已查询候选但不能自动确认作品身份",
     "database_no_exact_match": "数据库候选与源标题、类型或年份不完全一致，需要补充线索",
     "database_ambiguous": "数据库中有多个同名同类型候选，未自动选择第一项",
-    "database_detail_conflict": "数据库详情与源文件标题、类型、年份或候选 ID 不一致",
+    "database_detail_conflict": "已读详情与源文件证据存在明确矛盾，不是缺字段",
+    "database_detail_missing": "候选详情已查，但缺少排除歧义所需字段；不是字段冲突",
+    "database_detail_contract": "请求的候选与数据库返回的身份不一致，不能用该详情排除候选",
 }
+DATABASE_AUDIT_STOPS = frozenset(reason for reason in AUDIT_REASONS if reason.startswith("database_")) - {"database_unavailable"}
 SAMPLE_PATTERN = re.compile(r"(^|[\\/ ._-])(sample|samples|trailer|extras?)([\\/ ._-]|$)", re.IGNORECASE)
 SEASON_PATTERN = re.compile(r"(?:^|[ ._-])S(\d{1,2})(?:E\d{1,4})?", re.IGNORECASE)
 EPISODE_PATTERN = re.compile(r"S(\d{1,2})E(\d{1,4})", re.IGNORECASE)
@@ -406,7 +410,7 @@ def source_identity_evidence(obj: dict[str, Any]) -> tuple[dict[str, Any], str]:
     digest = evidence_digest(obj)
     discs = [row for row in obj.get("entries") or [] if row.get("type") == "dir" and item_name(row).casefold() in DISC_DIRECTORIES]
     if discs and not digest["file_count"]:
-        root = parsed_name(item_name(obj.get("root") or {}))
+        root = parsed_name(obj.get("disc_title", item_name(obj.get("root") or {})))
         if len(discs) == 1 and root.get("parsed") and root.get("hint"):
             return {"title": root["hint"], "titles": root.get("hints") or [root["hint"]], "title_groups": [root.get("hints") or [root["hint"]]],
                     "year": str(root.get("year") or ""), "media_type": "movie", "seasons": [], "disc": True, "mapping_review": False}, ""
@@ -763,59 +767,112 @@ def history_group_key(row: dict[str, Any]) -> str:
     return ""
 
 
-def partition_entries(top: dict[str, Any], entries: list[dict[str, Any]], histories: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """把一个下载目录拆成作品任务；只使用可证明的历史边界，不猜标题。"""
+def source_parent(row):
+    return normal_path(Path(normal_path(row.get("path"))).parent)
+
+
+def attach_sidecars(partitions, sidecars):
+    owners = defaultdict(set)
+    for index, partition in enumerate(partitions):
+        for row in partition["entries"]:
+            owners[source_parent(row)].add(index)
+    unmatched = 0
+    for row in sidecars:
+        eligible = owners.get(source_parent(row), ())
+        if len(eligible) == 1:
+            partitions[next(iter(eligible))]["entries"].append(row)
+        else:
+            unmatched += 1
+    return unmatched
+
+
+def partition_entries(top: dict[str, Any], entries: list[dict[str, Any]], _histories: list[dict[str, Any]], *, attach=True) -> list[dict[str, Any]]:
+    """正片和原盘标记可开立作品；附件只能留在有唯一归属的作品里。"""
     rows = [top] if top.get("type") == "file" else entries
-    exact_history: dict[str, dict[str, Any]] = {}
-    for history in histories:
-        source = normal_path(history_source(history))
-        if source:
-            exact_history[source] = history
-    videos = [row for row in rows if is_media_file(row) and not is_sample(row)]
-    video_parents = {normal_path(Path(str(row.get("path") or "")).parent) for row in videos}
-    sidecars = [row for row in rows if is_sidecar(row) and not is_sample(row)]
-    media_rows = [*videos, *sidecars]
-    if not media_rows:
-        return []
+    videos = [row for row in rows if row.get("type", "file") == "file" and is_media_file(row) and not is_sample(row)]
+    discs = [row for row in rows if row.get("type") == "dir" and item_name(row).casefold() in DISC_DIRECTORIES
+             and not is_sample(row)]
+    top_path = normal_path(top.get("path"))
+    def child_group(row):
+        path = normal_path(row.get("path"))
+        relative = path[len(top_path):].lstrip("/") if top_path and under(path, top_path) else ""
+        return relative.split("/", 1)[0] if "/" in relative else ""
+
+    # 历史不决定当前源边界；跨目录混包只用当前正片结构拆，季目录保持同包。
+    children = defaultdict(list)
+    for row in videos:
+        children[child_group(row)].append(row)
+    child_dirs = [key for key in children if key]
+    split = len(child_dirs) >= 2 and not any(re.fullmatch(r"(?:season|s)[ ._-]?\d{1,2}", key, re.IGNORECASE) for key in child_dirs)
     groups: dict[str, list[dict[str, Any]]] = {}
-    unmatched: list[dict[str, Any]] = []
-    for row in media_rows:
-        # 旧下载 hash 可能已经过期；它只提供线索，不决定当前文件边界。
-        key = ""
-        if key:
-            groups.setdefault(key, []).append(row)
-        else:
-            unmatched.append(row)
-    # 没有历史边界时，只在“多个非季度子目录且各自都有视频”这一结构证据充分的
-    # 合集/混包场景拆分；Season 1、Season 2 仍保持为同一部剧。
-    if unmatched:
-        top_path = normal_path(top.get("path"))
-        children: dict[str, list[dict[str, Any]]] = {}
-        for row in unmatched:
-            relative = normal_path(row.get("path"))[len(top_path):].lstrip("/") if top_path and under(row.get("path"), top_path) else ""
-            first = relative.split("/", 1)[0] if "/" in relative else ""
-            children.setdefault(first, []).append(row)
-        splittable = [key for key, values in children.items() if key and any(is_media_file(row) for row in values)]
-        season_children = any(re.fullmatch(r"(?:season|s)[ ._-]?\d{1,2}", key, re.IGNORECASE) for key in splittable)
-        if len(splittable) >= 2 and not season_children:
-            for child in splittable:
-                groups[f"folder:{child}"] = children[child]
-            leftovers = [row for key, values in children.items() if key not in splittable for row in values]
-            if leftovers:
-                groups["unmatched"] = leftovers
-        else:
-            groups["unmatched"] = unmatched
+    for child, members in children.items():
+        groups.setdefault(f"folder:{child}" if split and child else "unmatched", []).extend(members)
+    disc_titles = {}
+    for row in discs:
+        directory = source_parent(row)
+        if not under(directory, top_path):
+            continue
+        key = "disc" if directory == top_path else "disc:" + directory[len(top_path):].lstrip("/")
+        disc_titles[key] = item_name(top) if directory == top_path else directory.rsplit("/", 1)[-1]
+        groups.setdefault(key, []).append(row)
     result: list[dict[str, Any]] = []
     for key, members in groups.items():
-        member_histories = [
-            row for row in histories
-            if history_group_key(row) == key and any(normal_path(history_source(row)) == normal_path(item.get("path")) for item in members)
-        ] if key != "unmatched" else []
-        label = item_name(top)
-        if key.startswith("folder:"):
-            label = key.split(":", 1)[1]
-        result.append({"group_key": key, "label": label, "root": top, "entries": members, "histories": member_histories})
+        label = disc_titles.get(key, key.split(":", 1)[1] if key.startswith("folder:") else item_name(top))
+        partition = {"group_key": key, "label": label, "root": top, "entries": members, "histories": []}
+        if key in disc_titles:
+            partition["disc_title"] = disc_titles[key]
+        result.append(partition)
+    if attach:
+        attach_sidecars(result, source_sidecars(rows))
     return result
+
+
+def source_sidecars(rows):
+    return [row for row in rows if row.get("type", "file") == "file" and is_sidecar(row) and not is_sample(row)]
+
+
+def source_objects(top, entries, memberships, *, complete):
+    """全量和单项共用同一投影；不让旧的附件身份重新开立作品。"""
+    storage = top.get("storage") or "local"
+    path = normal_path(top.get("path"))
+    partitions = partition_entries(top, entries, [], attach=False)
+    assigned = {}
+    for partition in partitions:
+        if "disc_title" in partition:
+            continue
+        remaining = []
+        for entry in partition["entries"]:
+            ref = stable_id(entry.get("storage") or storage, normal_path(entry.get("path")))
+            choice = memberships.get(ref)
+            if choice and choice["file_fp"] == fingerprint([entry]):
+                answer = json.loads(choice["identity_json"])
+                group = assigned.setdefault(choice["assignment_id"], {"group_key": "membership:" + choice["assignment_id"],
+                    "label": answer.get("title") or item_name(top), "entries": [], "user_identity": answer})
+                group["entries"].append(entry)
+            else:
+                remaining.append(entry)
+        partition["entries"] = remaining
+    partitions = [row for row in partitions if row["entries"]] + list(assigned.values())
+    ignored = attach_sidecars(partitions, source_sidecars(entries))
+    if not partitions and not complete:
+        partitions = [{"group_key": "read-error", "label": item_name(top), "entries": []}]
+    objects = []
+    for partition in partitions:
+        rows = partition["entries"]
+        obj = {"id": stable_id(storage, path, partition["group_key"]), "label": partition["label"],
+               "root": top, "entries": rows, "complete": complete, "group_key": partition["group_key"],
+               "preview_sources": [] if "disc_title" in partition or not rows else [top] if len(partitions) == 1
+                                  else [row for row in rows if is_media_file(row)],
+               "fingerprint": fingerprint([top, *rows])}
+        for key in ("disc_title", "user_identity"):
+            if key in partition:
+                obj[key] = partition[key]
+        objects.append(obj)
+    return objects, ignored if complete else 0
+
+
+def source_attachment_warning(count):
+    return {"stage": "source_attachments", "message": f"{count} 个未能唯一归到正片或原盘的附件不作为作品识别；文件未改动"}
 
 
 class Ledger:
@@ -1651,6 +1708,7 @@ class GovernorService:
             histories = []
             warnings.append({"stage": "history", "message": "本轮未取得整理历史；继续按当前文件调查，不影响源文件覆盖"})
         objects: list[dict[str, Any]] = []
+        ignored_attachments = 0
         memberships = {row["file_id"]: row for row in self.ledger.query("SELECT * FROM memberships")}
         self.ledger.update_job(job_id, total=len(download_roots), done=0, current="准备读取下载目录")
         for root_index, root in enumerate(download_roots, 1):
@@ -1675,36 +1733,10 @@ class GovernorService:
                 if is_sample(top):
                     continue
                 entries = self._walk(job_id, top, errors)
-                partitions = partition_entries(top, entries, histories)
-                assigned: dict[str, dict[str, Any]] = {}
-                for partition in partitions:
-                    unassigned = []
-                    for entry in partition["entries"]:
-                        ref = stable_id(entry.get("storage") or "local", normal_path(entry.get("path")))
-                        choice = memberships.get(ref)
-                        if choice and choice["file_fp"] == fingerprint([entry]):
-                            group = assigned.setdefault(choice["assignment_id"], {"group_key": "membership:" + choice["assignment_id"], "label": json.loads(choice["identity_json"]).get("title") or item_name(top), "entries": [], "user_identity": json.loads(choice["identity_json"])})
-                            group["entries"].append(entry)
-                        else:
-                            unassigned.append(entry)
-                    partition["entries"] = unassigned
-                partitions = [row for row in partitions if row["entries"]] + list(assigned.values())
-                if not partitions and any(under(error["path"], top.get("path")) or under(top.get("path"), error["path"]) for error in errors):
-                    partitions = [{"group_key": "read-error", "label": item_name(top), "entries": [], "histories": []}]
-                if not partitions and not any(item_name(row).casefold() in DISC_DIRECTORIES for row in entries if row.get("type") == "dir"):
-                    continue
                 complete = not any(under(error["path"], top.get("path")) or under(top.get("path"), error["path"]) for error in errors)
-                for partition in partitions or [{"group_key": "disc", "label": item_name(top), "root": top, "entries": entries, "histories": []}]:
-                    preview_sources = [top] if len(partitions) <= 1 else [row for row in partition["entries"] if is_media_file(row)]
-                    obj = {
-                        "id": stable_id(top.get("storage") or "local", normal_path(top.get("path")), partition["group_key"]),
-                        "label": partition["label"], "root": top, "entries": partition["entries"],
-                        "complete": complete, "group_key": partition["group_key"], "preview_sources": preview_sources,
-                    }
-                    if partition.get("user_identity"):
-                        obj["user_identity"] = partition["user_identity"]
-                    obj["fingerprint"] = fingerprint([top, *partition["entries"]])
-                    objects.append(obj)
+                projected, ignored = source_objects(top, entries, memberships, complete=complete)
+                objects.extend(projected)
+                ignored_attachments += ignored
             self.ledger.update_job(job_id, done=root_index)
         # 根枚举可能在已处理子项之后才报告异常，不能让先处理的对象误标完整。
         for obj in objects:
@@ -1714,6 +1746,8 @@ class GovernorService:
         library = self._cached_library(library_roots) if job.get("id") == job_id and job.get("mode") == "incremental" else {}
         if not library:
             library = self._index_library(job_id, library_roots)
+        if ignored_attachments:
+            warnings.append(source_attachment_warning(ignored_attachments))
         return Inventory(objects, library_roots, histories, errors, library, warnings)
 
     def _cached_library(self, roots):
@@ -1731,6 +1765,7 @@ class GovernorService:
         if not downloads or not libraries:
             raise ValueError("当前目录配置不可用，不能局部重查")
         errors, objects, histories = [], [], []
+        ignored_attachments = 0
         roots = {}
         for object_id in object_ids:
             row = self.ledger.one("SELECT source_json FROM objects WHERE id=?", (object_id,))
@@ -1754,34 +1789,15 @@ class GovernorService:
                 elif not getattr(self.adapter, "absence_is_authoritative", False):
                     raise ValueError("当前接口不能确认源容器不存在，请先检查现在")
                 continue
-            entries = self._walk(job_id, top, errors)
-            partitions = partition_entries(top, entries, [])
-            assigned = {}
-            for partition in partitions:
-                unassigned = []
-                for entry in partition["entries"]:
-                    ref = stable_id(entry.get("storage") or "local", normal_path(entry.get("path")))
-                    choice = memberships.get(ref)
-                    if choice and choice["file_fp"] == fingerprint([entry]):
-                        answer = json.loads(choice["identity_json"])
-                        group = assigned.setdefault(choice["assignment_id"], {"group_key": "membership:" + choice["assignment_id"], "label": answer.get("title") or item_name(top), "entries": [], "user_identity": answer})
-                        group["entries"].append(entry)
-                    else:
-                        unassigned.append(entry)
-                partition["entries"] = unassigned
-            partitions = [row for row in partitions if row["entries"]] + list(assigned.values())
-            if not partitions and errors:
-                partitions = [{"group_key": "read-error", "label": item_name(top), "entries": []}]
-            if not partitions and any(item_name(row).casefold() in DISC_DIRECTORIES for row in entries if row.get("type") == "dir"):
-                partitions = [{"group_key": "disc", "label": item_name(top), "entries": entries}]
-            for partition in partitions:
-                obj = {"id": stable_id(storage, path, partition["group_key"]), "label": partition["label"],
-                       "root": top, "entries": partition["entries"], "group_key": partition["group_key"],
-                       "complete": not errors, "preview_sources": [top] if len(partitions) == 1 else partition["entries"]}
-                if partition.get("user_identity"):
-                    obj["user_identity"] = partition["user_identity"]
-                obj["fingerprint"] = fingerprint([top, *obj["entries"]])
-                objects.append(obj)
+            top = {**top, "storage": storage}
+            if is_sample(top):
+                continue
+            local_errors: list[dict[str, str]] = []
+            entries = self._walk(job_id, top, local_errors)
+            projected, ignored = source_objects(top, entries, memberships, complete=not local_errors)
+            errors.extend(local_errors)
+            objects.extend(projected)
+            ignored_attachments += ignored
             for old in self.ledger.query("SELECT id,source_json FROM objects WHERE status!='REMOVED'"):
                 old_obj = json.loads(old["source_json"])
                 old_top = old_obj.get("root") or {}
@@ -1791,7 +1807,8 @@ class GovernorService:
                         histories.extend(json.loads(source["payload_json"]).get("histories") or [])
         # 仍可核验具体目标，但不能用缓存证明“没有其他入口”。
         library = self._cached_library(libraries)
-        return Inventory(objects, libraries, histories, errors, library)
+        warnings = [source_attachment_warning(ignored_attachments)] if ignored_attachments else []
+        return Inventory(objects, libraries, histories, errors, library, warnings)
 
     @staticmethod
     def _evidence(obj: dict[str, Any]) -> dict[str, Any]:
@@ -1863,6 +1880,8 @@ class GovernorService:
         evaluations: list[dict[str, Any]] = []
         decision = adjudicate_identity([], [])
         funnel: dict[str, Any] = {"queries": [], "candidates": [], "detail_budget": MAX_IDENTITY_DETAILS, "budget_exhausted": False}
+        review = {"not_checked": 0, "missing_fields": 0, "contradictions": 0, "contract_conflicts": 0,
+                  "read_errors": 0, "followup_calls": 0}
         if not reason and not callable(getattr(self.adapter, "media_info", None)):
             reason = "database_unavailable"
         if not reason:
@@ -1933,47 +1952,82 @@ class GovernorService:
                     else:
                         evaluations.append({"key": identity_key(candidate), "status": "excluded", "reason": excluded})
                 # 精确搜索命中只安排读取次序，不能排除译名竞争项或当作详情别名。
-                funnel["budget_exhausted"] = overflow or len(plausible) > MAX_IDENTITY_DETAILS
                 verified = []
-                detail_errors = False
-                for candidate, trace in plausible[:MAX_IDENTITY_DETAILS]:
+                def read_detail(candidate, trace, *, followup=False):
+                    label = "源身份候选补查" if followup else "源身份数据库详情"
+                    timeout = IDENTITY_FOLLOWUP_TIMEOUT_SECONDS if followup else SEARCH_TIMEOUT_SECONDS
                     try:
-                        data = model_dict(self._readonly_call(job_id, "源身份数据库详情", self.adapter.media_info, candidate, timeout=SEARCH_TIMEOUT_SECONDS))
+                        data = model_dict(self._readonly_call(job_id, label, self.adapter.media_info, candidate, timeout=timeout))
                     except AuditCancelled:
                         raise
                     except IdentityDetailConflict as error:
                         comparisons.append(error.receipt)
-                        trace["detail"] = "contract_conflict"
-                        evaluations.append({"key": identity_key(candidate), "status": "unknown", "reason": "detail_contract_conflict"})
-                        continue
+                        evaluation = evaluate_candidate(error.receipt)
+                        inconsistent = any(evaluation["fields"].get(key) == "contradiction" for key in ("media_source", "media_id", "media_type"))
+                        trace["detail"] = "contract_conflict" if inconsistent else "fields_missing"
+                        review["contract_conflicts" if inconsistent else "missing_fields"] += 1
+                        evaluations.append({**evaluation, "key": identity_key(candidate), "status": "unknown"})
+                        return
                     except Exception as error:  # noqa: BLE001 - 候选隔离；失败竞争项不能视为已排除
                         trace.update(detail="error", error_type=type(error).__name__)
-                        detail_errors = True
+                        review["read_errors"] += 1
                         evaluations.append({"key": identity_key(candidate), "status": "unknown", "reason": "detail_error"})
                         self._identity_attempt(obj, "source_database", "error", error)
-                        continue
+                        return
                     resolved = identity_from_media(data)
                     comparison = detail_comparison(evidence, candidate, resolved, data)
                     comparisons.append(comparison)
                     matches = identity_key(resolved) == identity_key(candidate) and source_matches_database(evidence, resolved, data)
-                    evaluations.append(evaluate_candidate(comparison, matches=matches))
-                    trace["detail"] = "verified" if matches else "conflict"
-                    if matches:
+                    evaluation = evaluate_candidate(comparison, matches=matches)
+                    evaluations.append(evaluation)
+                    if evaluation["status"] == "supported":
+                        trace["detail"] = "verified"
                         verified.append(public_identity(resolved))
+                    elif evaluation["status"] == "excluded":
+                        trace["detail"] = "contradiction"
+                        review["contradictions"] += 1
+                    elif any(comparison["fields"][key] == "mismatch" for key in ("media_source", "media_id", "media_type")):
+                        trace["detail"] = "contract_conflict"
+                        review["contract_conflicts"] += 1
+                    elif evaluation["missing_fields"]:
+                        trace["detail"] = "fields_missing"
+                        review["missing_fields"] += 1
+                    else:
+                        trace["detail"] = "unresolved"
+
+                attempted = min(len(plausible), MAX_IDENTITY_DETAILS)
+                for candidate, trace in plausible[:attempted]:
+                    read_detail(candidate, trace)
+                # 仅在补一次就可能闭环时加一项短预算；不重试已失败/缺字段，也不扩张候选页。
+                if (len(plausible) == attempted + 1 and len(verified) == 1 and not overflow and not required_query_errors
+                        and all(row["status"] != "unknown" for row in evaluations)):
+                    candidate, trace = plausible[attempted]
+                    review["followup_calls"] = 1
+                    attempted += 1
+                    read_detail(candidate, trace, followup=True)
+                pending_details = [identity_key(row) for row, _ in plausible[attempted:]]
+                review["not_checked"] = len(pending_details)
+                funnel["budget_exhausted"] = overflow or bool(pending_details)
                 decision = adjudicate_identity(
                     [{"key": identity_key(row), "identity": row} for row in verified], evaluations,
-                    pending=[identity_key(row) for row, _ in plausible[MAX_IDENTITY_DETAILS:]], truncated=overflow or bool(required_query_errors))
+                    pending=pending_details, truncated=overflow or bool(required_query_errors))
+                decision["detail_review"] = review
                 if required_query_errors:
                     decision["blocked_by"].append("required_query_failed")
+                if review["read_errors"]:
+                    decision["coverage"]["status"] = "partial"
                 decision["coverage"].update(queries_done=sum(row["status"] == "completed" for row in funnel["queries"]),
                                             query_errors=query_errors, required_query_errors=required_query_errors,
-                                            details_done=len(comparisons), details_attempted=min(len(plausible), MAX_IDENTITY_DETAILS))
+                                            details_done=len(comparisons), details_attempted=attempted)
                 if decision["decision"] == "verified":
                     identity, status = verified[0], "verified"
                 else:
+                    detail_errors = bool(review["read_errors"])
                     reason = ("database_page_full" if overflow else "database_budget_exhausted" if funnel["budget_exhausted"]
                               else "database_error" if detail_errors or required_query_errors else "source_title_unresolved" if evidence.get("search_only")
-                              else "database_ambiguous" if len(verified) > 1 else "database_detail_conflict" if comparisons else "database_no_exact_match")
+                              else "database_ambiguous" if len(verified) > 1 else "database_detail_contract" if review["contract_conflicts"]
+                              else "database_detail_missing" if review["missing_fields"] else "database_detail_conflict" if review["contradictions"]
+                              else "database_no_exact_match")
                     if detail_errors or required_query_errors:
                         status = "error"
                 self._identity_attempt(obj, "source_database", status)
@@ -1987,6 +2041,7 @@ class GovernorService:
             "reason": reason, "checked_at": utcnow(), "identity_key": identity_key(identity),
             "evidence": evidence, "candidate_count": len(candidates),
             "detail_comparisons": comparisons,
+            "detail_review": review,
             "funnel": funnel,
             "decision": decision,
             "scope": "source_naming_database_match_not_content_or_download_completeness",
@@ -2029,7 +2084,7 @@ class GovernorService:
         if verified:
             return IdentityResolution("verified", verified, independent[:12], "rule_database_verified")
         history_candidates = {identity_key(value): value for row in histories if identity_key(value := history_identity(row))}
-        if audit_reason in {"database_error", "database_page_full", "database_budget_exhausted", "source_title_unresolved", "database_ambiguous", "database_detail_conflict", "database_no_exact_match"}:
+        if audit_reason in DATABASE_AUDIT_STOPS or audit_reason == "source_title_unresolved":
             candidates = [*independent, *[row for key, row in history_candidates.items() if key not in {identity_key(value) for value in independent}]]
             return IdentityResolution("candidate", {}, candidates[:12], "search_error" if audit_reason == "database_error" else "needs_user_confirmation")
         native: dict[str, Any] = {}
@@ -2053,7 +2108,7 @@ class GovernorService:
             return IdentityResolution("candidate", {}, candidates[:12], "search_error" if audit_reason == "database_error" else "native_and_history_agree")
         if audit_reason == "database_error":
             return IdentityResolution("candidate", {}, candidates[:12], "search_error")
-        if not independent and audit_reason not in {"database_no_exact_match", "database_page_full", "database_ambiguous", "database_detail_conflict"} and (not identity_key(native) or (history_candidates and identity_key(native) not in history_candidates)):
+        if not independent and (not identity_key(native) or (history_candidates and identity_key(native) not in history_candidates)):
             digest = self._evidence(obj)
             hints = [row["hint"] for row in digest["title_hints"][:3]] or [digest["container_hint"]]
             # 剧集包的年份可能是播出季年份，不作为强过滤条件。
@@ -2245,7 +2300,8 @@ class GovernorService:
         discovery = {"revision": REVISION, "fingerprint": library.get("fingerprint"), "sources": {}}
         remaining = 0
         unsupported = [row for row in obj.get("entries") or [] if row.get("type") != "file"]
-        source_items = {normal_path(row.get("path")): row for row in obj.get("entries") or [] if row.get("path") and row.get("type") == "file"}
+        source_items = {normal_path(row.get("path")): row for row in obj.get("entries") or []
+                        if row.get("path") and row.get("type") == "file" and "disc_title" not in obj}
         observations = observations or ReadObservation(getattr(self.adapter, "get_item", None))
         previews, history_by_source, old_by_source = defaultdict(list), defaultdict(list), defaultdict(list)
         for row in self._preview_items(preview):
@@ -2414,7 +2470,17 @@ class GovernorService:
         if identity_state not in {"confirmed", "verified"}:
             audit = identity_audit if identity_audit is not None else self._identity_audit(obj["id"])
             reason = AUDIT_REASONS.get(audit.get("reason"), "尚未取得可用的源文件与数据库核验结果；候选不是最终答案")
-            findings.append({"kind": "identity_confirmation", "reason": reason, "evidence": {"candidate_count": 0, "audit_reason": audit.get("reason")}})
+            review = audit.get("detail_review") or {}
+            additional = [f"{review[key]} 项{label}" for key, label, primary in (
+                ("not_checked", "候选详情未查", {"database_budget_exhausted", "database_page_full"}),
+                ("missing_fields", "已查详情缺关键字段", {"database_detail_missing"}),
+                ("contract_conflicts", "请求与回读身份不一致", {"database_detail_contract"}),
+                ("read_errors", "详情读取失败", {"database_error"}),
+            ) if review.get(key) and audit.get("reason") not in primary]
+            if additional:
+                reason += "；另有 " + "、".join(additional)
+            findings.append({"kind": "identity_confirmation", "reason": reason, "evidence": {
+                "candidate_count": audit.get("candidate_count", 0), "audit_reason": audit.get("reason"), "detail_review": review}})
             # 候选库是否来自本轮全量是全局范围说明，由 findings.coverage 展示。
             # 不为每个身份待定对象重复产生一张卡，也不覆盖原盘不支持的原因。
             if any(pair.get("status") == "read_error" for pair in receipt.get("pairs", [])):
@@ -2728,7 +2794,7 @@ class GovernorService:
             self.ledger.save_observation("__library__", "configuration", True, library_fp, {"roots": inventory.library_roots})
             self.ledger.save_observation("__library__", "warnings", True, library_fp, {"warnings": inventory.warnings})
             self.ledger.save_observation(job_id, "inventory_result", not inventory.errors, library_fp, {
-                "error_count": len(inventory.errors), "warning_count": len(inventory.warnings),
+                "error_count": len(inventory.errors), "warning_count": len(inventory.warnings), "notices": inventory.warnings,
                 "library": {key: inventory.library[key] for key in ("complete", "cached", "file_count") if key in inventory.library}})
             current_ids = {obj["id"] for obj in inventory.objects}
             for obj in inventory.objects:
@@ -2929,7 +2995,7 @@ class GovernorService:
         metric = self.ledger.one("SELECT payload_json FROM observations WHERE object_id=? AND kind='audit_metrics'", (job.get("id"),))
         pending = max(0, int(json.loads(selection["payload_json"])["count"]) - int(job.get("done") or 0)) if selection else None
         return {"job": job, "counts": counts, "pending_objects": pending, "discovery_complete": bool(selection),
-                "inventory_errors": inventory.get("error_count", 0), "library": inventory.get("library", {}),
+                "inventory_errors": inventory.get("error_count", 0), "inventory_notices": inventory.get("notices", []), "library": inventory.get("library", {}),
                 "metrics": json.loads(metric["payload_json"]) if metric else None,
                 "queued_rechecks": len(self.ledger.query("SELECT object_id FROM observations WHERE kind='recheck_queue' AND complete=0")),
                 "objects": (self.ledger.one("SELECT COUNT(*) count FROM objects WHERE status!='REMOVED'") or {}).get("count", 0), "readonly_inflight": self._read_inflight, "readonly_limit": MAX_READ_WORKERS, "ai_enabled": self.ai_enabled, "read_only": self.read_only}
@@ -3084,8 +3150,9 @@ class GovernorService:
             valid = {stable_id(row.get("storage") or "local", normal_path(row.get("path"))): row for row in entries}
             if not file_refs or len(set(file_refs)) != len(file_refs) or any(ref not in valid for ref in file_refs):
                 raise ValueError("所选文件已经变化，请重新读取")
-            if not any(is_media_file(valid[ref]) or is_sidecar(valid[ref]) for ref in file_refs):
-                raise ValueError("至少选择一个媒体或附件文件")
+            file_refs = [ref for ref in file_refs if valid[ref].get("type", "file") == "file" and is_media_file(valid[ref])]
+            if not file_refs:
+                raise ValueError("拆分作品至少需要一个正片文件；附件不能单独确认，原盘请按整项确认")
             assignment_id = stable_id(identity_key(candidate), *sorted(file_refs))
             with self._lock, self.ledger.transaction():
                 current = self.ledger.one("SELECT fingerprint FROM objects WHERE id=?", (object_id,))

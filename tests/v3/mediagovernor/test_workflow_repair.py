@@ -205,13 +205,25 @@ def test_confirmation_during_running_job_is_persistently_queued(tmp_path):
     assert restarted.status()["queued_rechecks"] == 1
 
 
-def test_ready_object_is_committed_before_next_recognition_returns(tmp_path):
+@pytest.mark.parametrize("reverse_order", [False, True])
+def test_ready_object_is_committed_before_next_recognition_returns(tmp_path, reverse_order):
     service, adapter, source, _ = tree_service(tmp_path)
-    source.with_name("Other.mkv").write_bytes(b"other")
+    other = source.with_name("Other.mkv")
+    other.write_bytes(b"other")
+    original_list = adapter.list_dir
+
+    def list_dir(item):
+        entries = original_list(item)
+        if G.normal_path(item["path"]) == G.normal_path(str(source.parent)):
+            return sorted(entries, key=lambda row: row["path"], reverse=reverse_order)
+        return entries
+
+    adapter.list_dir = list_dir
+    first, second = (other, source) if reverse_order else (source, other)
     entered, release = threading.Event(), threading.Event()
     original = adapter.recognize
     def recognize(path):
-        if Path(path).name == "Other.mkv":
+        if Path(path).name == second.name:
             entered.set()
             release.wait(4)
         return original(path)
@@ -220,7 +232,10 @@ def test_ready_object_is_committed_before_next_recognition_returns(tmp_path):
     worker = service._thread
     try:
         assert entered.wait(3)
-        assert service.ledger.one("SELECT COUNT(*) n FROM observations WHERE kind='checked_job'")["n"] == 1
+        checked = service.ledger.query(
+            "SELECT o.label FROM observations c JOIN objects o ON o.id=c.object_id WHERE c.kind='checked_job'"
+        )
+        assert [row["label"] for row in checked] == [first.name]
         assert service.status()["pending_objects"] == 1
     finally:
         release.set()
@@ -399,11 +414,11 @@ def test_partial_nested_source_read_is_visible_and_cannot_retire_old_objects(tmp
     assert any(row["kind"] == "read_error" for row in service.findings()["errors"])
 
 
-def test_subtitle_only_container_is_not_ignored():
+def test_subtitle_only_container_is_counted_without_a_work_card():
     top = {"path": "/fixture/download/Subtitles", "type": "dir"}
     subtitle = {"path": "/fixture/download/Subtitles/Film.zh.srt", "type": "file"}
-    groups = G.partition_entries(top, [subtitle], [])
-    assert len(groups) == 1 and groups[0]["entries"] == [subtitle]
+    objects, ignored = G.source_objects(top, [subtitle], {}, complete=True)
+    assert objects == [] and ignored == 1
 
 
 def test_source_replacement_with_same_metadata_invalidates_repair(tmp_path):
