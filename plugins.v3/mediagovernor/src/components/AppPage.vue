@@ -313,7 +313,7 @@ onBeforeUnmount(() => { window.clearInterval(timer); refreshRevision++; detailRe
   <main class="governor-shell">
     <section class="hero">
       <div>
-        <p class="eyebrow">MediaGovernor 5.1.11 · 只读试用候选</p>
+        <p class="eyebrow">MediaGovernor 5.1.12 · 本地只读候选</p>
         <p v-if="readOnly" class="notice">只读模式：可以检查、确认身份和查看预览，不会执行媒体修复。</p>
         <h1>检查现在，找到真实问题</h1>
         <p class="lead">逐作品比较原文件、当前硬链接和 MoviePilot 应有结果。已经完成的结果会立即保存，关掉页面也不会中断。</p>
@@ -347,6 +347,14 @@ onBeforeUnmount(() => { window.clearInterval(timer); refreshRevision++; detailRe
       <p v-if="status.inventory_errors" class="warning">本轮有 {{ status.inventory_errors }} 处目录读取异常，不代表已经查全。</p>
       <p v-if="status.readonly_inflight" class="notice">仍有 {{ status.readonly_inflight }} 个只读调用未退出。停止等待不代表底层请求已结束。</p>
       <p v-if="status.queued_rechecks" class="notice">{{ status.queued_rechecks }} 个局部重查已排队；停止后保留，下一次检查继续处理。</p>
+      <p v-if="status.registration?.enabled" class="notice">
+        <template v-if="!status.registration.subscribed_kinds?.length">当前没有可用的事件监听，不代表没有新下载或整理。</template>
+        有 {{ status.registration.pending_receipts }} 条整理事件尚未完成预览复查。
+        <template v-if="status.registration.last_scope?.unmatched_pending_receipts != null">
+          上次完整枚举未能精确关联 {{ status.registration.last_scope.unmatched_pending_receipts }} 条待查事件。
+        </template>
+        <template v-if="status.registration.discarded_receipts">近期记录已轮替 {{ status.registration.discarded_receipts }} 条，不是完整历史。</template>
+      </p>
       <p v-if="receiptMetrics && !awaitingResults" class="notice">本轮耗时 {{ formatAuditSeconds(receiptMetrics.wall_seconds) }}；任务结束时仍未返回的只读调用 {{ receiptMetrics.readonly_residual }} 个。</p>
       <details v-if="receiptMetrics && !awaitingResults">
         <summary>查看检查耗时与调用</summary>
@@ -447,6 +455,13 @@ onBeforeUnmount(() => { window.clearInterval(timer); refreshRevision++; detailRe
           <p v-if="selected.query_extraction?.status !== 'not_requested'" class="notice">AI 搜索词提取：{{ ({ queries: '已提取搜索词，不代表数据库验证通过', empty: '无可提取线索', unsupported: '公开能力不支持', timeout: '已超时', error: '调用错误', format_error: '输出格式或片段不合规', authentication_error: '密钥认证失败', permission_error: '没有访问权限', rate_limited: '服务商限流', request_rejected: '协议或参数被拒绝', endpoint_or_model_unavailable: '接口或模型不存在', network_error: '网络连接失败', budget_deferred: '本轮预算用完，尚未尝试' })[selected.query_extraction?.status] || '尚未请求' }}。模型只提供搜索线索，不决定身份。</p>
         </section>
         <p v-if="selected.identity_state === 'verified'" class="notice">数据库核验时间：{{ selected.identity_audit?.checked_at || '未知' }}。缓存绑定当前源指纹与核验策略，最长复用 24 小时；文件变化或核验失效后会重新检查。</p>
+        <p v-if="selected.registration && !selected.registration.stale" class="notice">
+          源文件登记：{{ selected.registration.observed_file_count }} 个路径{{ selected.registration.source_inventory === 'incomplete' ? '（范围未读完）' : '' }}。
+          <template v-if="selected.registration.intent_status === 'competing_intents'">有冲突的下载意图，仅供参考。</template>
+          <template v-else-if="selected.registration.intents?.length">有下载意图线索，仅供参考。</template>
+          <template v-if="selected.registration.receipts?.length">有 {{ selected.registration.receipts.length }} 条对应到源路径的整理事件，不代表当前已整理或作品认对。</template>
+          下载任务的完整文件归属未核验。
+        </p>
         <p v-if="selected.digest?.episode_mapping_review" class="warning">作品身份与季集映射分开核验：存在推断集号，官方预览映射状态为 {{ selected.preview?.mapping?.status || '尚未核对' }}；身份通过不代表集号已通过。</p>
         <details v-if="selected.identity_audit?.detail_comparisons?.length">
           <summary>数据库详情字段核对（不含原始详情）</summary>
