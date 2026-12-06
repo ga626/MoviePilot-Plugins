@@ -55,6 +55,15 @@ const needsCleanupApproval = computed(() => repairPlan.value?.entries?.some(row 
 const stopping = computed(() => running.value && Boolean(job.value.cancel_requested))
 const progress = computed(() => job.value.total ? Math.round((job.value.done || 0) * 100 / job.value.total) : 0)
 const pendingObjects = computed(() => status.value.pending_objects || 0)
+const reviewCards = computed(() => {
+  const cards = new Map()
+  for (const row of snapshot.value.confirmations || []) {
+    const card = cards.get(row.object_id) || { ...row, reasons: [] }
+    card.reasons.push(row.reason)
+    cards.set(row.object_id, card)
+  }
+  return [...cards.values()]
+})
 const hasResults = computed(() => snapshot.value.problems.length + snapshot.value.confirmations.length + snapshot.value.errors.length + (snapshot.value.normal?.length || 0) > 0)
 const identityReady = computed(() => ['confirmed', 'verified'].includes(selected.value?.identity_state))
 const provenanceLabel = computed(() => ({
@@ -313,7 +322,7 @@ onBeforeUnmount(() => { window.clearInterval(timer); refreshRevision++; detailRe
   <main class="governor-shell">
     <section class="hero">
       <div>
-        <p class="eyebrow">MediaGovernor 5.1.13 · 只读候选</p>
+        <p class="eyebrow">MediaGovernor 5.1.14 · 只读候选</p>
         <p v-if="readOnly" class="notice">只读模式：可以检查、确认身份和查看预览，不会执行媒体修复。</p>
         <h1>检查现在，找到真实问题</h1>
         <p class="lead">逐作品比较原文件、当前硬链接和 MoviePilot 应有结果。已经完成的结果会立即保存，关掉页面也不会中断。</p>
@@ -370,7 +379,7 @@ onBeforeUnmount(() => { window.clearInterval(timer); refreshRevision++; detailRe
 
     <section class="summary-grid">
       <article><strong>{{ snapshot.problems.length }}</strong><span>已证实的当前归档问题（不等于历史执行失败）</span></article>
-      <article><strong>{{ snapshot.confirmations.length }}</strong><span>尚未确定，需要补充证据</span></article>
+      <article><strong>{{ reviewCards.length }}</strong><span>待审核对象（{{ snapshot.confirmations.length }} 条原因）</span></article>
       <article><strong>{{ snapshot.errors.length }}</strong><span>读取或预览错误（另有 {{ pendingObjects }} 个未处理）</span></article>
       <article><strong>{{ status.objects || 0 }}</strong><span>当前作品</span></article>
     </section>
@@ -391,7 +400,7 @@ onBeforeUnmount(() => { window.clearInterval(timer); refreshRevision++; detailRe
     </section>
 
     <section v-if="snapshot.notices?.length" class="panel">
-      <header><h2>另有入口（不是故障）</h2><span>{{ snapshot.notices.length }} 项</span></header>
+      <header><h2>其他入口及附件提醒</h2><span>{{ snapshot.notices.length }} 项</span></header>
       <button v-for="item in snapshot.notices" :key="item.id" class="result-row" @click="openItem(item)">
         <span><b>{{ item.title }}</b><small>{{ item.reason }}</small></span>
       </button>
@@ -404,9 +413,9 @@ onBeforeUnmount(() => { window.clearInterval(timer); refreshRevision++; detailRe
     </details>
 
     <section class="panel review-panel">
-      <header><div><p class="eyebrow">尚未确定</p><h2>身份歧义或待补充证据</h2></div><span>{{ snapshot.confirmations.length }} 项</span></header>
-      <button v-for="item in snapshot.confirmations" :key="item.id" class="result-row" @click="openItem(item)">
-        <span><b>{{ item.title }}</b><small>{{ item.reason }}</small><small>{{ item.current_job ? '本轮结果' : '保留的上轮结果，尚未本轮复核' }} · {{ item.checked_at || '时间未知' }}</small></span><i>选择正确答案 →</i>
+      <header><div><p class="eyebrow">尚未确定</p><h2>按对象审核证据</h2></div><span>{{ reviewCards.length }} 个对象</span></header>
+      <button v-for="item in reviewCards" :key="item.object_id" class="result-row" @click="openItem(item)">
+        <span><b>{{ item.title }}</b><small v-for="(reason, index) in item.reasons" :key="index">{{ reason }}</small><small>{{ item.current_job ? '本轮结果' : '保留的上轮结果，尚未本轮复核' }} · {{ item.checked_at || '时间未知' }}</small></span><i>查看并审核 →</i>
       </button>
       <p v-if="!snapshot.confirmations.length" class="empty">没有等待你决定的项目。</p>
     </section>
@@ -460,7 +469,8 @@ onBeforeUnmount(() => { window.clearInterval(timer); refreshRevision++; detailRe
           <template v-if="selected.registration.intent_status === 'competing_intents'">有冲突的下载意图，仅供参考。</template>
           <template v-else-if="selected.registration.intents?.length">有下载意图线索，仅供参考。</template>
           <template v-if="selected.registration.receipts?.length">有 {{ selected.registration.receipts.length }} 条对应到源路径的整理事件，不代表当前已整理或作品认对。</template>
-          下载任务的完整文件归属未核验。
+          <template v-if="selected.registration.task_membership === 'members_observed'">本对象正片的任务成员路径与大小已对应；不代表整个下载任务完整或身份正确。</template>
+          <template v-else>下载任务的完整文件归属未核验（已对应 {{ selected.registration.task_members?.length || 0 }} 个正片）。</template>
         </p>
         <p v-if="selected.digest?.episode_mapping_review" class="warning">作品身份与季集映射分开核验：存在推断集号，官方预览映射状态为 {{ selected.preview?.mapping?.status || '尚未核对' }}；身份通过不代表集号已通过。</p>
         <details v-if="selected.identity_audit?.detail_comparisons?.length">
@@ -468,6 +478,8 @@ onBeforeUnmount(() => { window.clearInterval(timer); refreshRevision++; detailRe
           <p v-for="(receipt, index) in selected.identity_audit.detail_comparisons" :key="index" class="notice">{{ receipt.requested_key || '请求身份缺失' }} → {{ receipt.returned_key || '详情身份缺失' }}：{{ Object.entries(receipt.fields).map(([key, value]) => `${key}=${value}`).join('；') }}</p>
         </details>
         <p v-if="selected.relations?.coverage?.unsupported_source_count" class="warning">{{ selected.relations.coverage.unsupported_source_count }} 个原盘或目录未进入逐文件配对；当前合同不支持其物理关系，不会算成正常或整理失败。</p>
+        <p v-if="selected.relations?.disc_status === 'checked'" class="notice">原盘按官方预期目录核对 {{ selected.relations.coverage.disc_leaf_count }} 个结构文件；不代表播放或独立硬链接类型通过，不提供原盘修复。</p>
+        <p v-if="selected.identity_audit?.decision?.noncompetitive_unread?.length" class="notice">另有 {{ selected.identity_audit.decision.noncompetitive_unread.length }} 个标题不相交的低相关候选未读取详情，已保留供审核。</p>
         <p v-if="selected.relations?.coverage" class="notice">候选已记录 {{ selected.relations.pairs?.length || 0 }} 对，本轮已查 {{ selected.relations.coverage.checked_pairs || 0 }} 对，待查 {{ selected.relations.coverage.pending_pairs || 0 }} 对。{{ selected.relations.coverage.note }}</p>
         <p v-if="selected.relations?.coverage" class="notice">源视频 {{ selected.relations.coverage.source_video_count ?? '未知' }} 个，已证实关联 {{ selected.relations.coverage.linked_source_count ?? '未知' }} 个，未关联或未证实 {{ selected.relations.coverage.unlinked_or_unproven_sources ?? '未知' }} 个；候选对数不是已覆盖视频数。</p>
         <form class="choice-area" @submit.prevent="searchCandidates">
