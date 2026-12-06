@@ -46,6 +46,9 @@ IDENTITY_AUDIT_REVISION = "source-database-v8-candidate-evidence"
 MAX_IDENTITY_CANDIDATES = 64
 MAX_IDENTITY_DETAILS = 3
 IDENTITY_FOLLOWUP_TIMEOUT_SECONDS = 4
+MAX_IDENTITY_FOLLOWUPS_PER_OBJECT = 10
+MAX_IDENTITY_FOLLOWUPS_PER_JOB = 40
+IDENTITY_FOLLOWUP_JOB_SECONDS = 24
 MAX_IDENTITY_QUERIES = 3
 IDENTITY_AUDIT_SECONDS = 86400
 AUDIT_REASONS = {
@@ -74,6 +77,16 @@ MEDIA_ID_PATTERN = re.compile(r"[\[{](tmdb|douban)(?:id)?[-= :]+([1-9][0-9]{0,11
 
 class AuditCancelled(Exception):
     """用户要求停止只读检查；不得被记录成检查失败。"""
+
+
+@dataclass
+class IdentityFollowupBudget:
+    """只计同轮候选补查；不挤占其他作品的首轮详情预算。"""
+    calls_left: int = MAX_IDENTITY_FOLLOWUPS_PER_JOB
+    seconds_left: float = IDENTITY_FOLLOWUP_JOB_SECONDS
+
+    def can_start(self, count: int) -> bool:
+        return 0 < count <= min(self.calls_left, MAX_IDENTITY_FOLLOWUPS_PER_OBJECT) and self.seconds_left >= 1
 
 
 class IdentityDetailConflict(ValueError):
@@ -1576,7 +1589,7 @@ class GovernorService:
             if stats is not None:
                 stats[reason] += 1
 
-    def _readonly_call(self, job_id: str, label: str, function: Any, *args: Any, timeout: int = MOVIEPILOT_TIMEOUT_SECONDS) -> Any:
+    def _readonly_call(self, job_id: str | None, label: str, function: Any, *args: Any, timeout: float = MOVIEPILOT_TIMEOUT_SECONDS) -> Any:
         """让不可中断的宿主只读调用具备可取消等待和统一期限。
 
         Python 不能安全杀死正在执行的同步线程，因此取消或超时后只丢弃它的
@@ -1908,7 +1921,19 @@ class GovernorService:
         row = self.ledger.one("SELECT payload_json FROM observations WHERE object_id=? AND kind='identity_audit'", (object_id,))
         return json.loads(row["payload_json"]) if row else {}
 
-    def _verify_source_identity(self, obj: dict[str, Any], job_id: str | None) -> tuple[dict[str, Any], list[dict[str, Any]], str]:
+    @staticmethod
+    def _retry_pending_detail_budget(audit: dict[str, Any], budget: IdentityFollowupBudget) -> bool:
+        decision = audit.get("decision") or {}
+        pending = (decision.get("coverage") or {}).get("details_pending") or 0
+        funnel = audit.get("funnel") or {}
+        return (audit.get("reason") == "database_budget_exhausted" and
+                (not funnel.get("bounded_followup") or funnel.get("followup_deferred") == "job_budget") and
+                decision.get("decision") == "supported" and
+                len(decision.get("supported_candidates") or []) == 1 and
+                len(decision.get("unknown_competitors") or []) == pending and budget.can_start(pending))
+
+    def _verify_source_identity(self, obj: dict[str, Any], job_id: str | None, *,
+                                followup_budget: IdentityFollowupBudget | None = None) -> tuple[dict[str, Any], list[dict[str, Any]], str]:
         """有界源搜索及独立详情回读；不以结果顺序、历史或 AI 投票定身份。"""
         evidence, reason = source_identity_evidence(obj)
         candidates: list[dict[str, Any]] = []
@@ -1918,6 +1943,8 @@ class GovernorService:
         evaluations: list[dict[str, Any]] = []
         decision = adjudicate_identity([], [])
         funnel: dict[str, Any] = {"queries": [], "candidates": [], "detail_budget": MAX_IDENTITY_DETAILS, "budget_exhausted": False}
+        if followup_budget is not None:
+            funnel["bounded_followup"] = True
         review = {"not_checked": 0, "missing_fields": 0, "contradictions": 0, "contract_conflicts": 0,
                   "read_errors": 0, "followup_calls": 0}
         if not reason and not callable(getattr(self.adapter, "media_info", None)):
@@ -1991,9 +2018,9 @@ class GovernorService:
                         evaluations.append({"key": identity_key(candidate), "status": "excluded", "reason": excluded})
                 # 精确搜索命中只安排读取次序，不能排除译名竞争项或当作详情别名。
                 verified = []
-                def read_detail(candidate, trace, *, followup=False):
-                    label = "源身份候选补查" if followup else "源身份数据库详情"
-                    timeout = IDENTITY_FOLLOWUP_TIMEOUT_SECONDS if followup else SEARCH_TIMEOUT_SECONDS
+                def read_detail(candidate, trace, *, followup_timeout=None):
+                    label = "源身份候选补查" if followup_timeout is not None else "源身份数据库详情"
+                    timeout = followup_timeout if followup_timeout is not None else SEARCH_TIMEOUT_SECONDS
                     try:
                         data = model_dict(self._readonly_call(job_id, label, self.adapter.media_info, candidate, timeout=timeout))
                     except AuditCancelled:
@@ -2036,13 +2063,29 @@ class GovernorService:
                 attempted = min(len(plausible), MAX_IDENTITY_DETAILS)
                 for candidate, trace in plausible[:attempted]:
                     read_detail(candidate, trace)
-                # 仅在补一次就可能闭环时加一项短预算；不重试已失败/缺字段，也不扩张候选页。
-                if (len(plausible) == attempted + 1 and len(verified) == 1 and not overflow and not required_query_errors
-                        and all(row["status"] != "unknown" for row in evaluations)):
-                    candidate, trace = plausible[attempted]
-                    review["followup_calls"] = 1
-                    attempted += 1
-                    read_detail(candidate, trace, followup=True)
+                # 仅在唯一支持项有机会闭环时查剩余项。已有歧义、细节未证实、
+                # 查询失败或分页截断不靠扩大预算放行。
+                remaining = len(plausible) - attempted
+                if len(verified) == 1 and not overflow and not required_query_errors and not evidence.get("search_only") and all(row["status"] != "unknown" for row in evaluations):
+                    budget = followup_budget
+                    if budget is None and remaining == 1:
+                        budget = IdentityFollowupBudget(1, IDENTITY_FOLLOWUP_TIMEOUT_SECONDS)
+                    if followup_budget is not None and 0 < remaining <= MAX_IDENTITY_FOLLOWUPS_PER_OBJECT and not budget.can_start(remaining):
+                        funnel["followup_deferred"] = "job_budget"
+                    if budget is not None and budget.can_start(remaining):
+                        while attempted < len(plausible) and budget.can_start(1):
+                            self._check_cancelled(job_id)
+                            candidate, trace = plausible[attempted]
+                            attempted += 1
+                            review["followup_calls"] += 1
+                            budget.calls_left -= 1
+                            started = time.monotonic()
+                            try:
+                                read_detail(candidate, trace, followup_timeout=min(IDENTITY_FOLLOWUP_TIMEOUT_SECONDS, budget.seconds_left))
+                            finally:
+                                budget.seconds_left -= time.monotonic() - started
+                            if evaluations[-1]["status"] != "excluded":
+                                break
                 pending_details = [identity_key(row) for row, _ in plausible[attempted:]]
                 review["not_checked"] = len(pending_details)
                 funnel["budget_exhausted"] = overflow or bool(pending_details)
@@ -2108,7 +2151,8 @@ class GovernorService:
         payload["attempts"] = [*payload["attempts"], attempt][-24:]
         self.ledger.save_observation(obj["id"], "identity_diagnostics", True, obj["fingerprint"], payload)
 
-    def _resolve_identity(self, obj: dict[str, Any], histories: list[dict[str, Any]], queries: list[str] | None = None, allow_ai: bool = True, force: bool = False, job_id: str | None = None) -> tuple[str, dict[str, Any], list[dict[str, Any]], str]:
+    def _resolve_identity(self, obj: dict[str, Any], histories: list[dict[str, Any]], queries: list[str] | None = None, allow_ai: bool = True, force: bool = False, job_id: str | None = None, *,
+                          followup_budget: IdentityFollowupBudget | None = None) -> tuple[str, dict[str, Any], list[dict[str, Any]], str]:
         saved = self._saved_identity(obj)
         reusable = self._identity_cache_usable(saved, obj)
         if reusable and user_confirmed(saved):
@@ -2116,9 +2160,10 @@ class GovernorService:
         if reusable and saved["state"] == "verified" and not force:
             return IdentityResolution("verified", json.loads(saved["identity_json"]), json.loads(saved["candidates_json"]), saved["provenance"])
         if reusable and saved["state"] == "candidate" and not force:
-            return IdentityResolution("candidate", {}, json.loads(saved["candidates_json"]), saved["provenance"])
+            if followup_budget is None or not self._retry_pending_detail_budget(self._identity_audit(obj["id"]), followup_budget):
+                return IdentityResolution("candidate", {}, json.loads(saved["candidates_json"]), saved["provenance"])
         self._identity_attempt(obj, "source", "started", reset=True)
-        verified, independent, audit_reason = self._verify_source_identity(obj, job_id)
+        verified, independent, audit_reason = self._verify_source_identity(obj, job_id, followup_budget=followup_budget)
         if verified:
             return IdentityResolution("verified", verified, independent[:12], "rule_database_verified")
         history_candidates = {identity_key(value): value for row in histories if identity_key(value := history_identity(row))}
@@ -2880,6 +2925,7 @@ class GovernorService:
             self.ledger.save_observation(job_id, "selection", True, "selected", {"count": len(selected)})
             completed = 0
             ai_batches = 0
+            identity_followup_budget = IdentityFollowupBudget()
             for offset in range(0, len(selected), 4):
                 self._check_cancelled(job_id)
                 batch = selected[offset:offset + 4]
@@ -2920,7 +2966,8 @@ class GovernorService:
                     saved = self._saved_identity(obj)
                     reused_candidate = bool(mode != "full" and saved and saved["state"] == "candidate" and self._identity_cache_usable(saved, obj))
                     histories = self._histories_for(obj, inventory.histories)
-                    probe = self._resolve_identity(obj, histories, allow_ai=False, force=mode == "full", job_id=job_id)
+                    probe = self._resolve_identity(obj, histories, allow_ai=False, force=mode == "full", job_id=job_id,
+                                                   followup_budget=identity_followup_budget)
                     resolved[obj["id"]] = probe
                     if self.ai_enabled and probe[0] not in {"confirmed", "verified"} and probe[3] != "search_error" and not reused_candidate and self._query_packet(obj).get("eligible"):
                         needs_queries.append(obj)
