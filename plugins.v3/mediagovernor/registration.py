@@ -52,18 +52,44 @@ def source_ref(storage, path):
     return _token("source", storage, path)
 
 
-def _task_ref(downloader, hash_value):
+def task_ref(downloader, hash_value):
     downloader = _text(downloader)
     if not downloader or not isinstance(hash_value, str) or not re.fullmatch(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}", hash_value):
         return None
     return _token("task", downloader, hash_value.lower())
 
 
+def attach_member_intents(registration, receipts):
+    """Join a current uniquely attributed object even before any transfer receipt."""
+    refs = {member["task_ref"] for member in registration.get("task_members", [])}
+    if registration.get("task_membership") != "members_observed" or len(refs) != 1:
+        return
+    ref = next(iter(refs))
+    claims = {json.dumps(row["facts"], sort_keys=True): row["facts"] for row in receipts
+              if row["kind"] == "download_intent" and row["task_ref"] == ref}
+    if claims:
+        registration["intents"] = [row for row in registration["intents"] if row["task_ref"] != ref]
+        registration["intents"].append({"task_ref": ref, "claims": list(claims.values())})
+        identities = {json.dumps(claim["identity"], sort_keys=True) for row in registration["intents"]
+                      for claim in row["claims"] if claim["identity"]}
+        registration["intent_status"] = "competing_intents" if len(identities) > 1 else "linked_as_clue"
+
+
+def bound_intent_basis(registration):
+    if not registration or registration.get("task_membership") != "members_observed":
+        return []
+    refs = {member["task_ref"] for member in registration.get("task_members", [])}
+    if len(refs) != 1:
+        return []
+    return sorted({json.dumps(claim["identity"], sort_keys=True) for row in registration.get("intents", [])
+                   if row["task_ref"] in refs for claim in row["claims"] if claim.get("identity")})
+
+
 def event_receipt(kind, payload, event_id):
     """Allowlisted projection; never serialize the raw event or torrent context."""
     key = _text(_field(payload, "idempotency_key"), 512)
     if kind == "download_intent":
-        task = _task_ref(_field(payload, "downloader"), _field(payload, "hash"))
+        task = task_ref(_field(payload, "downloader"), _field(payload, "hash"))
         if not task:
             return None
         ctx = _field(payload, "context")
@@ -87,7 +113,7 @@ def event_receipt(kind, payload, event_id):
     elif kind in ("transfer_complete", "transfer_failed"):
         file = _field(payload, "fileitem")
         ref = source_ref(_enum(_field(file, "storage")), _enum(_field(file, "path"))) if _field(file, "type") == "file" else None
-        task = _task_ref(_field(payload, "downloader"), _field(payload, "download_hash"))
+        task = task_ref(_field(payload, "downloader"), _field(payload, "download_hash"))
         facts = {}
     else:
         return None

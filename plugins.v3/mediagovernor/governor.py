@@ -26,7 +26,9 @@ from typing import Any
 from .adjudication import (REVISION, IdentityResolution, QueryResults, adjudicate_identity, associated, build_snapshot,
                            evaluate_candidate, extraction_packet, file_placement, physical_state, split_identity,
                            validate_queries, query_error_kind)
-from .registration import EVENT_LIMIT, SCHEMA as REGISTRATION_SCHEMA, event_receipt, project_registrations, source_ref
+from .source_evidence import disc_layout, nfo_identity, task_member_paths
+from .registration import (EVENT_LIMIT, SCHEMA as REGISTRATION_SCHEMA, event_receipt, project_registrations,
+                           source_ref, task_ref, attach_member_intents, bound_intent_basis)
 
 VIDEO_EXTENSIONS = {".mkv", ".mp4", ".avi", ".mov", ".wmv", ".m4v", ".ts", ".m2ts", ".iso"}
 SIDECAR_EXTENSIONS = {".srt", ".ass", ".ssa", ".sub", ".nfo", ".jpg", ".jpeg", ".png", ".webp"}
@@ -42,7 +44,7 @@ MAX_TREE_NODES = 100000
 MAX_AI_BATCHES_PER_JOB = 8
 PREVIEW_REVISION = "exact-file-reconciliation-v8-file-evidence"
 CANDIDATE_RETRY_SECONDS = 3600
-IDENTITY_AUDIT_REVISION = "source-database-v8-candidate-evidence"
+IDENTITY_AUDIT_REVISION = "source-database-v9-scoped-evidence"
 MAX_IDENTITY_CANDIDATES = 64
 MAX_IDENTITY_DETAILS = 3
 IDENTITY_FOLLOWUP_TIMEOUT_SECONDS = 4
@@ -57,6 +59,7 @@ AUDIT_REASONS = {
     "source_year_missing": "源文件与同名容器都没有明确年份，尚不能排除同名作品",
     "source_structure_ambiguous": "源文件的电影或季集结构不明确，不能自动选择类型",
     "source_identifier_ambiguous": "源文件的显式作品编号有冲突或只覆盖部分正片，未替整包选择身份",
+    "source_identifier_conflict": "源文件名称、编号或已关联的下载意图/NFO 存在不同身份，需要审核",
     "database_unavailable": "当前宿主没有可用的数据库详情接口，身份仍为候选",
     "database_error": "数据库核验失败，不代表没有匹配作品；可稍后重新检查",
     "database_page_full": "本次数据库返回超过核验预算，候选尚未全部检查",
@@ -207,7 +210,7 @@ def preview_cache_usable(payload: dict[str, Any], basis: str) -> bool:
     if not isinstance(payload, dict) or payload.get("_basis") != basis:
         return False
     summary = payload.get("summary") if isinstance(payload.get("summary"), dict) else {}
-    if any(int(summary.get(key) or 0) > 0 for key in ("failed", "contract_errors", "attachment_failed")):
+    if any(int(summary.get(key) or 0) > 0 for key in ("failed", "contract_errors")):
         return False
     validation = payload.get("validation")
     if isinstance(validation, dict) and validation.get("status") != "verified":
@@ -426,8 +429,11 @@ def source_identity_evidence(obj: dict[str, Any]) -> tuple[dict[str, Any], str]:
     if discs and not digest["file_count"]:
         root = parsed_name(obj.get("disc_title", item_name(obj.get("root") or {})))
         if len(discs) == 1 and root.get("parsed") and root.get("hint"):
+            series = root.get("season") is not None or root.get("episode") is not None
             return {"title": root["hint"], "titles": root.get("hints") or [root["hint"]], "title_groups": [root.get("hints") or [root["hint"]]],
-                    "year": str(root.get("year") or ""), "media_type": "movie", "seasons": [], "disc": True, "mapping_review": False}, ""
+                    "year": str(root.get("year") or ""), "media_type": "tv" if series else "movie",
+                    "seasons": [int(root["season"])] if root.get("season") is not None else [],
+                    "disc": True, "mapping_review": series}, ""
     # 多标题族先保留为候选证据，交给数据库别名归并；不能因为中英文、真人版
     # 上下文或同包的少量标题差异，在数据库查询前把整包判成混包。
     if not digest["file_count"] or digest["overflow"]:
@@ -444,10 +450,17 @@ def source_identity_evidence(obj: dict[str, Any]) -> tuple[dict[str, Any], str]:
     # 是映射层的缺口，不需要把整包作品身份退回。没有任何剧集上下文的
     # 文件仍不擅自并入电视剧。
     series_context = all(row.get("episode") is not None or row.get("season") is not None for row in parsed)
+    version_tags = [tuple(sorted(set(re.findall(r"(?i)(?:2160p|1080p|720p|remux|extended|director[ ._-]?s[ ._-]?cut|theatrical[ ._-]?cut)", item_name(file).casefold()))))
+                    for file in files]
+    common_titles = set.intersection(*[{title_key(value) for value in row.get("hints", []) if value} for row in parsed])
+    movie_versions = (len(files) > 1 and bool(common_titles) and all(version_tags)
+                      and len(set(version_tags)) == len(files)
+                      and len({row.get("year") for row in parsed}) == 1
+                      and all(row.get("year") for row in parsed))
     if all(episodes) or (series_context and not any(row.get("part") for row in parsed)):
         mtype = "tv"
     elif not any(episodes) and all(row.get("season") is None for row in parsed) and (len(files) == 1 or (
-            all(row.get("part") for row in parsed) and len({row["part"] for row in parsed}) == len(files))):
+            all(row.get("part") for row in parsed) and len({row["part"] for row in parsed}) == len(files)) or movie_versions):
         mtype = "movie"
     else:
         return {}, "source_structure_ambiguous"
@@ -482,6 +495,8 @@ def source_identity_evidence(obj: dict[str, Any]) -> tuple[dict[str, Any], str]:
 def source_matches_database(evidence: dict[str, Any], identity: dict[str, Any], details: dict[str, Any] | None = None) -> bool:
     """精确匹配不是视频内容鉴定；多义/不完整数据不会被宽松相似度放行。"""
     if evidence.get("search_only") or media_type_key(identity.get("media_type")) != evidence["media_type"]:
+        return False
+    if evidence.get("explicit_id") and identity_key(evidence["explicit_id"]) != identity_key(identity):
         return False
     titles = media_aliases(identity)
     groups = evidence.get("title_groups") or [[evidence.get("title")]]
@@ -1179,6 +1194,59 @@ class MoviePilotAdapter:
                 or normal_path(item.get("path")) != normal_path(path)):
             raise ValueError("文件查询回执与请求的存储、路径或类型不符")
         return item
+
+    def source_nfo(self, item: dict[str, Any]) -> dict[str, Any]:
+        """3.3.0 local download_file returns the original path without copying."""
+        if item.get("storage") != "local" or Path(item["path"]).suffix.casefold() != ".nfo":
+            return {}
+        if not self.supports_exact_absence("local"):
+            return {}
+        current = self.get_item("local", item["path"])
+        if not current or current.get("type") != "file" or not 0 < int(current.get("size") or 0) <= 65536:
+            return {}
+        ports = self._ports()
+        fileitem = ports["FileItem"](**{key: current[key] for key in ("path", "storage", "type", "name") if key in current})
+        path = ports["storage"].download_file(fileitem)
+        if path is None or normal_path(path) != normal_path(item["path"]):
+            return {}
+        with Path(path).open("rb") as stream:
+            return nfo_identity(stream.read(65537))
+
+    def download_membership(self, source_paths: set[str]) -> dict[str, Any]:
+        """Read existing task memberships only; never query trackers or add tasks."""
+        from app.sdk.chain import ChainBase
+        chain = ChainBase()
+        tasks = chain.list_torrents(include_all_tags=True)
+        if tasks is None:
+            return {"status": "unsupported", "members": {}}
+        matches = defaultdict(list)
+        relevant = []
+        deadline = time.monotonic() + 15
+        for value in tasks:
+            task = model_dict(value)
+            root = normal_path(task.get("content_path") or task.get("path"))
+            if root and any(under(path, root) for path in source_paths):
+                relevant.append(task)
+        partial = len(relevant) > 32
+        for task in relevant[:32]:
+            if time.monotonic() >= deadline:
+                partial = True
+                break
+            ref = task_ref(task.get("downloader"), task.get("hash"))
+            if not ref:
+                partial = True
+                continue
+            members = chain.torrent_files(task["hash"], downloader=task["downloader"])
+            if members is None or len(members) > 10000:
+                partial = True
+                continue
+            paths = task_member_paths(task, [model_dict(row) for row in members])
+            if not paths:
+                partial = True
+            for path, member in paths.items():
+                if path in source_paths:
+                    matches[path].append({**member, "task_ref": ref})
+        return {"status": "partial" if partial else "observed", "members": dict(matches)}
 
     def preview_configuration(self) -> dict[str, Any]:
         from app.sdk.config import settings
@@ -1912,7 +1980,12 @@ class GovernorService:
                 return False
             try:
                 age = (datetime.now(timezone.utc) - datetime.fromisoformat(saved["updated_at"])).total_seconds()
-                return matches and 0 <= age < CANDIDATE_RETRY_SECONDS
+                # A stable interpretation conflict is not a transient provider
+                # error. Avoid repeatedly asking the same database every hour.
+                stable_review = audit.get("reason") in {"database_ambiguous", "database_detail_missing",
+                    "database_detail_conflict", "database_no_exact_match", "source_ambiguous",
+                    "source_structure_ambiguous", "source_title_unresolved", "source_identifier_conflict"}
+                return matches and 0 <= age < (IDENTITY_AUDIT_SECONDS if stable_review else CANDIDATE_RETRY_SECONDS)
             except (ValueError, TypeError):
                 return False
         return matches
@@ -1933,7 +2006,8 @@ class GovernorService:
                 len(decision.get("unknown_competitors") or []) == pending and budget.can_start(pending))
 
     def _verify_source_identity(self, obj: dict[str, Any], job_id: str | None, *,
-                                followup_budget: IdentityFollowupBudget | None = None) -> tuple[dict[str, Any], list[dict[str, Any]], str]:
+                                followup_budget: IdentityFollowupBudget | None = None,
+                                registration: dict[str, Any] | None = None) -> tuple[dict[str, Any], list[dict[str, Any]], str]:
         """有界源搜索及独立详情回读；不以结果顺序、历史或 AI 投票定身份。"""
         evidence, reason = source_identity_evidence(obj)
         candidates: list[dict[str, Any]] = []
@@ -1947,6 +2021,49 @@ class GovernorService:
             funnel["bounded_followup"] = True
         review = {"not_checked": 0, "missing_fields": 0, "contradictions": 0, "contract_conflicts": 0,
                   "read_errors": 0, "followup_calls": 0}
+        # Read only same-stem source NFOs when naming evidence is incomplete.
+        # NFO can be generated by an earlier bad match: use as a candidate clue,
+        # never as a second independent vote or override of a source name.
+        nfo_clues = []
+        nfo_reader = getattr(self.adapter, "source_nfo", None)
+        if callable(nfo_reader) and obj.get("complete") and (reason or not evidence.get("year") or evidence.get("search_only")):
+            videos = {(source_parent(row), Path(item_name(row)).stem) for row in obj.get("entries", [])
+                      if is_media_file(row) and not is_sample(row)}
+            for row in [item for item in obj.get("entries", []) if Path(item_name(item)).suffix.casefold() == ".nfo"
+                        and (source_parent(item), Path(item_name(item)).stem) in videos][:3]:
+                try:
+                    clue = self._readonly_call(job_id, "源NFO线索", nfo_reader, row, timeout=SEARCH_TIMEOUT_SECONDS)
+                    if clue:
+                        nfo_clues.append(clue)
+                except AuditCancelled:
+                    raise
+                except Exception:
+                    continue
+        source_seeds = []
+        if registration and registration.get("task_membership") == "members_observed":
+            task_refs = {row["task_ref"] for row in registration.get("task_members", [])}
+            for task in registration.get("intents", []):
+                if len(task_refs) != 1 or task["task_ref"] not in task_refs:
+                    continue
+                for claim in task.get("claims", []):
+                    item = claim.get("identity") or {}
+                    if item:
+                        seed = {"media_source": item["provider"], "media_id": item["id"],
+                                "media_type": item["type"], "candidate_origin": "download_intent"}
+                        if identity_key(seed):
+                            source_seeds.append(seed)
+        if nfo_clues:
+            evidence["source_nfo_clues"] = nfo_clues
+            for clue in nfo_clues:
+                for provider, identifier in clue.get("ids", []):
+                    candidate = {"media_source": provider, "media_id": identifier,
+                                 "media_type": clue["media_type"], "title": clue["title"], "year": clue["year"],
+                                 "candidate_origin": "source_nfo"}
+                    if identity_key(candidate):
+                        source_seeds.append(candidate)
+        evidence["source_candidate_refs"] = list(dict.fromkeys(identity_key(seed) for seed in source_seeds))
+        if reason:
+            candidates = list({identity_key(seed): seed for seed in source_seeds}.values())
         if not reason and not callable(getattr(self.adapter, "media_info", None)):
             reason = "database_unavailable"
         if not reason:
@@ -1987,6 +2104,9 @@ class GovernorService:
                     if len(collected) > MAX_IDENTITY_CANDIDATES:
                         break
                 grouped = {key: merge_search_identity(rows) for key, rows in collected.items()}
+                for seed in source_seeds:
+                    if identity_key(seed) not in grouped:
+                        grouped[identity_key(seed)] = (seed, False)
                 candidates = [row for row, _ in grouped.values()]
                 overflow = len(candidates) > MAX_IDENTITY_CANDIDATES
                 def search_priority(candidate):
@@ -2060,9 +2180,34 @@ class GovernorService:
                     else:
                         trace["detail"] = "unresolved"
 
+                # Search hits with fully named, disjoint title roles are not
+                # equally competitive once a movie's explicit title/year/type
+                # has been independently read back. Retain their unread state.
+                def noncompetitive(candidate):
+                    source_titles = {title_key(value) for value in evidence.get("titles", []) if value}
+                    known_titles = {title_key(value) for value in media_aliases(candidate) if value}
+                    return bool(len(verified) == 1 and evidence.get("media_type") == "movie"
+                                and evidence.get("year") and not evidence.get("search_only")
+                                and not overflow and not required_query_errors
+                                and candidate.get("title") and candidate.get("original_title")
+                                and media_type_key(candidate.get("media_type")) == "movie"
+                                and source_titles and known_titles and not source_titles & known_titles
+                                and identity_key(candidate) not in evidence["source_candidate_refs"]
+                                and not grouped[identity_key(candidate)][1]
+                                and all(row["status"] != "unknown" for row in evaluations))
+
+                deferred_noncompetitive = []
+                checked_plausible = []
+                for candidate, trace in plausible:
+                    if noncompetitive(candidate):
+                        trace["detail"] = "noncompetitive_unread"
+                        deferred_noncompetitive.append(identity_key(candidate))
+                    else:
+                        checked_plausible.append((candidate, trace))
+                        if len(checked_plausible) <= MAX_IDENTITY_DETAILS:
+                            read_detail(candidate, trace)
+                plausible = checked_plausible
                 attempted = min(len(plausible), MAX_IDENTITY_DETAILS)
-                for candidate, trace in plausible[:attempted]:
-                    read_detail(candidate, trace)
                 # 仅在唯一支持项有机会闭环时查剩余项。已有歧义、细节未证实、
                 # 查询失败或分页截断不靠扩大预算放行。
                 remaining = len(plausible) - attempted
@@ -2091,7 +2236,8 @@ class GovernorService:
                 funnel["budget_exhausted"] = overflow or bool(pending_details)
                 decision = adjudicate_identity(
                     [{"key": identity_key(row), "identity": row} for row in verified], evaluations,
-                    pending=pending_details, truncated=overflow or bool(required_query_errors))
+                    pending=[*pending_details, *deferred_noncompetitive], truncated=overflow or bool(required_query_errors),
+                    noncompetitive=deferred_noncompetitive)
                 decision["detail_review"] = review
                 if required_query_errors:
                     decision["blocked_by"].append("required_query_failed")
@@ -2100,11 +2246,20 @@ class GovernorService:
                 decision["coverage"].update(queries_done=sum(row["status"] == "completed" for row in funnel["queries"]),
                                             query_errors=query_errors, required_query_errors=required_query_errors,
                                             details_done=len(comparisons), details_attempted=attempted)
+                if len(verified) == 1:
+                    match = verified[0]
+                    conflicts = [identity_key(seed) for seed in source_seeds
+                                 if seed.get("media_source") == match.get("media_source")
+                                 and identity_key(seed) != identity_key(match)]
+                    if conflicts:
+                        decision.update(decision="supported", selected_key=None, source_identifier_conflicts=conflicts)
+                        decision["blocked_by"].append("source_identifier_conflict")
                 if decision["decision"] == "verified":
                     identity, status = verified[0], "verified"
                 else:
                     detail_errors = bool(review["read_errors"])
-                    reason = ("database_page_full" if overflow else "database_budget_exhausted" if funnel["budget_exhausted"]
+                    reason = ("source_identifier_conflict" if decision.get("source_identifier_conflicts") else
+                              "database_page_full" if overflow else "database_budget_exhausted" if funnel["budget_exhausted"]
                               else "database_error" if detail_errors or required_query_errors else "source_title_unresolved" if evidence.get("search_only")
                               else "database_ambiguous" if len(verified) > 1 else "database_detail_contract" if review["contract_conflicts"]
                               else "database_detail_missing" if review["missing_fields"] else "database_detail_conflict" if review["contradictions"]
@@ -2119,6 +2274,7 @@ class GovernorService:
                 self._identity_attempt(obj, "source_database", "error", error)
         self.ledger.save_observation(obj["id"], "identity_audit", status == "verified", obj["fingerprint"], {
             "policy": IDENTITY_AUDIT_REVISION, "source_fp": obj["fingerprint"], "status": status,
+            "bound_intent_basis": bound_intent_basis(registration),
             "reason": reason, "checked_at": utcnow(), "identity_key": identity_key(identity),
             "evidence": evidence, "candidate_count": len(candidates),
             "detail_comparisons": comparisons,
@@ -2152,22 +2308,25 @@ class GovernorService:
         self.ledger.save_observation(obj["id"], "identity_diagnostics", True, obj["fingerprint"], payload)
 
     def _resolve_identity(self, obj: dict[str, Any], histories: list[dict[str, Any]], queries: list[str] | None = None, allow_ai: bool = True, force: bool = False, job_id: str | None = None, *,
-                          followup_budget: IdentityFollowupBudget | None = None) -> tuple[str, dict[str, Any], list[dict[str, Any]], str]:
+                          followup_budget: IdentityFollowupBudget | None = None,
+                          registration: dict[str, Any] | None = None) -> tuple[str, dict[str, Any], list[dict[str, Any]], str]:
         saved = self._saved_identity(obj)
         reusable = self._identity_cache_usable(saved, obj)
         if reusable and user_confirmed(saved):
             return IdentityResolution("confirmed", json.loads(saved["identity_json"]), json.loads(saved["candidates_json"]), saved["provenance"])
+        if registration is not None and bound_intent_basis(registration) != self._identity_audit(obj["id"]).get("bound_intent_basis", []):
+            reusable = False
         if reusable and saved["state"] == "verified" and not force:
             return IdentityResolution("verified", json.loads(saved["identity_json"]), json.loads(saved["candidates_json"]), saved["provenance"])
         if reusable and saved["state"] == "candidate" and not force:
             if followup_budget is None or not self._retry_pending_detail_budget(self._identity_audit(obj["id"]), followup_budget):
                 return IdentityResolution("candidate", {}, json.loads(saved["candidates_json"]), saved["provenance"])
         self._identity_attempt(obj, "source", "started", reset=True)
-        verified, independent, audit_reason = self._verify_source_identity(obj, job_id, followup_budget=followup_budget)
+        verified, independent, audit_reason = self._verify_source_identity(obj, job_id, followup_budget=followup_budget, registration=registration)
         if verified:
             return IdentityResolution("verified", verified, independent[:12], "rule_database_verified")
         history_candidates = {identity_key(value): value for row in histories if identity_key(value := history_identity(row))}
-        if audit_reason in DATABASE_AUDIT_STOPS or audit_reason == "source_title_unresolved":
+        if audit_reason in DATABASE_AUDIT_STOPS or audit_reason in {"source_title_unresolved", "source_identifier_conflict"}:
             candidates = [*independent, *[row for key, row in history_candidates.items() if key not in {identity_key(value) for value in independent}]]
             return IdentityResolution("candidate", {}, candidates[:12], "search_error" if audit_reason == "database_error" else "needs_user_confirmation")
         native: dict[str, Any] = {}
@@ -2255,7 +2414,8 @@ class GovernorService:
             value = self._readonly_call(job_id, "官方预览", method, *arguments, timeout=min(MOVIEPILOT_TIMEOUT_SECONDS, remaining))
             response_items = self._preview_items(value)
             summary = value.get("summary") or {}
-            if int(summary.get("failed") or 0) > 0 or not response_items or int(summary.get("total") or 0) != len(response_items):
+            before_attachment_failures = attachment_failures
+            if not response_items or int(summary.get("total") or 0) != len(response_items):
                 failed_responses += 1
                 request_failed += 1
             expected_scope = {normal_path(row.get("path")) for row in selected}
@@ -2283,6 +2443,10 @@ class GovernorService:
                     items.append(response)
                     if (path, source_storage) not in expected_paths:
                         foreign_item = True
+            summary_failed = int(summary.get("failed") or 0)
+            if summary_failed and summary_failed != attachment_failures - before_attachment_failures:
+                failed_responses += 1
+                request_failed += 1
             if expected_scope != primary_scope or duplicate or foreign_item:
                 scope_conflicts += 1
                 failed_responses += 1
@@ -2349,11 +2513,11 @@ class GovernorService:
         if target_missing or source_missing:
             validation_status = "success_without_targets" if not request_failed and all(row.get("success", True) for row in unique) else "incomplete_targets"
             messages.append("官方请求返回成功，但没有为每个源文件给出可对账目标；不能判为正常")
-        elif failed_responses or failed or attachment_failures:
+        elif failed_responses or failed:
             validation_status = "failed"
         # “季集未证实”不能覆盖其他已知请求/条目范畴异常。
         if mapping.get("status") == "unresolved" and not (target_missing or source_missing or request_failed or
-                failed_items or attachment_failures or scope_conflicts or failed_responses != 1):
+                failed_items or scope_conflicts or failed_responses != 1):
             validation_status = "mapping_unresolved"
         if scope_conflicts:
             validation_status = "scope_mismatch"
@@ -2366,6 +2530,103 @@ class GovernorService:
                 "mapping": mapping, "validation": {"status": validation_status, "summary_success": bool(calls) and not request_failed,
                 "source_count": len(represented), "target_count": len(unique) - target_missing, "target_missing": target_missing,
                 "source_missing": source_missing}, "message": "；".join(messages[:3])}
+
+    def _disc_reconciliation(self, obj, identity, inventory, job_id):
+        """One directory preview; exact relative leaves only, never a global video pairing."""
+        receipt = {"pairs": [], "coverage": {"scope": "disc_required_leaves", "unsupported_source_count": 1,
+                    "candidate_discovery_complete": False, "pending_pairs": 0},
+                   "source_fp": obj["fingerprint"], "disc_status": "unsupported"}
+        preview = {}
+        if media_type_key(identity.get("media_type")) != "movie":
+            return preview, receipt
+        deadline = time.monotonic() + 60
+        markers = [row for row in obj.get("entries", []) if row.get("type") == "dir" and item_name(row).casefold() in DISC_DIRECTORIES]
+        if len(markers) != 1:
+            return preview, receipt
+        marker = markers[0]
+        storage = marker.get("storage") or "local"
+        root_path = source_parent(marker)
+        if not under(root_path, obj["root"].get("path")):
+            return preview, receipt
+        try:
+            root = self._readonly_call(job_id, "原盘源目录", self.adapter.get_item, storage, root_path)
+            if not root or root.get("type") != "dir":
+                return preview, receipt
+            # Never call a directory preview when a sibling partition could enter it.
+            root_members = self._readonly_call(job_id, "原盘源结构", self.adapter.list_dir, root)
+            if (sum(normal_path(row.get("path")) == normal_path(marker["path"]) and row.get("type") == "dir"
+                    for row in root_members) != 1
+                    or any(source_parent(row) != root_path or (row.get("storage") or storage) != storage
+                           for row in root_members)):
+                return preview, receipt
+            if any((row.get("type") == "file" and is_media_file(row)) or
+                   (row.get("type") == "dir" and item_name(row).casefold() not in {item_name(marker).casefold(), "certificate"})
+                   for row in root_members):
+                return preview, receipt
+            value = self._readonly_call(job_id, "原盘官方预览", self.adapter.preview, root, identity)
+            items = self._preview_items(value)
+            if len(items) != 1 or (value.get("summary") or {}).get("failed") or not items[0].get("success"):
+                return preview, receipt
+            item = items[0]
+            target_storage = item.get("target_storage") or "local"
+            target = normal_path(item.get("target"))
+            matching_roots = [row for row in inventory.library_roots
+                              if str(row.get("storage") or "local") == target_storage
+                              and under(target, row.get("path")) and target != normal_path(row.get("path"))]
+            policy = item.get("directory_policy") or {}
+            if (normal_path(item.get("source")) != root_path or str(item.get("source_storage") or storage) != storage
+                    or not target or under(target, root_path) or under(root_path, target) or not matching_roots
+                    or media_type_key(policy.get("media_type")) not in {"movie", "unknown"}):
+                return preview, receipt
+            library_root = max(matching_roots, key=lambda row: len(normal_path(row["path"])))
+            observed_root = self._readonly_call(job_id, "原盘媒体库根", self.adapter.get_item, target_storage, library_root["path"])
+            if not observed_root or observed_root.get("type") != "dir":
+                return preview, {**receipt, "disc_status": "target_root_unavailable"}
+            errors = []
+            leaves = self._walk(job_id, marker, errors, max_nodes=2048)
+            marker_path = normal_path(marker["path"])
+            files = [row for row in leaves if row.get("type") == "file"]
+            relatives = [normal_path(row["path"])[len(marker_path) + 1:] for row in files]
+            if errors or not disc_layout(relatives, item_name(marker)):
+                return preview, {**receipt, "disc_status": "structure_incomplete"}
+            for child in root_members:
+                if child.get("type") == "dir" and item_name(child).casefold() == "certificate":
+                    certificates = self._walk(job_id, child, errors, max_nodes=256)
+                    files.extend(row for row in certificates if row.get("type") == "file")
+            if errors or len(files) > MAX_RELATION_CHECKS_PER_OBJECT:
+                return preview, {**receipt, "disc_status": "scope_budget"}
+            # Same relative path and positive file relation are required; a
+            # target folder name, size match or preview success alone is not enough.
+            pairs = []
+            for source in files:
+                self._check_cancelled(job_id)
+                if time.monotonic() >= deadline:
+                    return preview, {**receipt, "pairs": pairs, "disc_status": "scope_budget"}
+                target_path = target + "/" + normal_path(source["path"])[len(root_path) + 1:]
+                target_item = {"storage": target_storage, "path": target_path, "type": "file"}
+                actual = self._readonly_call(job_id, "原盘目标叶子", self.adapter.get_item, target_storage, target_path)
+                if actual is None:
+                    relation = {"status": "missing" if self._exact_absence_supported(target_storage) else "unproven"}
+                elif actual.get("type") != "file":
+                    relation = {"status": "unproven", "present": True}
+                else:
+                    relation = self._readonly_call(job_id, "原盘文件关系", self.adapter.relationship, source, actual)
+                pairs.append({**relation, "source": source, "target": target_item, "roles": ["expected"],
+                              "id": stable_id(storage, source["path"], target_storage, target_path)})
+            receipt.update(pairs=pairs, disc_status="checked",
+                           coverage={"scope": "disc_required_leaves", "candidate_discovery_complete": True,
+                                     "unsupported_source_count": 0, "pending_pairs": 0, "checked_pairs": len(pairs),
+                                     "disc_leaf_count": len(files), "linked_source_count": sum(associated(pair) for pair in pairs)},
+                           facts={"expected_associated": sum(associated(pair) for pair in pairs),
+                                  "expected_missing": sum(pair.get("status") == "missing" for pair in pairs)})
+            preview = {"items": [item], "summary": {"total": 1, "success": 1, "failed": 0},
+                       "validation": {"status": "verified"}, "disc_readonly": True,
+                       "mapping": {"status": "not_applicable"}}
+            return preview, receipt
+        except AuditCancelled:
+            raise
+        except Exception:
+            return preview, {**receipt, "disc_status": "read_error"}
 
     def _observe_relations(self, obj: dict[str, Any], histories: list[dict[str, Any]], preview: dict[str, Any], inventory: Inventory, job_id: str | None, previous: dict[str, Any], observations: ReadObservation | None = None) -> dict[str, Any]:
         """身份前候选发现 + 有界公平逐对核验；False 不作为未关联证据。"""
@@ -2549,7 +2810,7 @@ class GovernorService:
             relation_observation.update(receipt)
         latest = latest_histories(histories)
         if receipt["coverage"].get("unsupported_source_count"):
-            findings.append({"kind": "relation_confirmation", "reason": "原盘或目录不是逐文件硬链接对象；当前物理关系合同不支持，未判为正常或整理失败", "evidence": {"unsupported_source_count": receipt["coverage"]["unsupported_source_count"]}})
+            findings.append({"kind": "relation_confirmation", "reason": "原盘或目录范围尚未证实；未判为正常或整理失败", "evidence": {"unsupported_source_count": receipt["coverage"]["unsupported_source_count"], "disc_status": receipt.get("disc_status")}})
         if identity_state not in {"confirmed", "verified"}:
             audit = identity_audit if identity_audit is not None else self._identity_audit(obj["id"])
             reason = AUDIT_REASONS.get(audit.get("reason"), "尚未取得可用的源文件与数据库核验结果；候选不是最终答案")
@@ -2571,6 +2832,20 @@ class GovernorService:
             return findings
         if receipt["coverage"].get("unsupported_source_count"):
             return findings
+        if "disc_title" in obj:
+            pairs = receipt.get("pairs", [])
+            missing = sum(pair.get("status") == "missing" for pair in pairs)
+            unproven = sum(not associated(pair) and pair.get("status") != "missing" for pair in pairs)
+            if missing:
+                findings.append({"kind": "expected_target_missing", "reason": f"原盘预计目录缺少 {missing} 个源结构文件；未断言全库未整理",
+                                 "evidence": {"count": missing, "scope": "disc_required_leaves"}})
+            if unproven or not pairs:
+                findings.append({"kind": "relation_confirmation", "reason": "原盘预期结构的文件关系尚未全部证实",
+                                 "evidence": {"count": unproven}})
+            return findings
+        if (preview.get("summary") or {}).get("attachment_failed"):
+            findings.append({"kind": "attachment_notice", "reason": "配套附件预览存在异常，正片位置单独核对",
+                             "evidence": {"count": preview["summary"]["attachment_failed"]}})
         preview_items = self._preview_items(preview)
         summary = preview.get("summary") if isinstance(preview.get("summary"), dict) else {}
         validation = preview.get("validation") if isinstance(preview.get("validation"), dict) else {}
@@ -2753,6 +3028,11 @@ class GovernorService:
             state, identity, provenance = "candidate", {}, "needs_user_confirmation"
         preview: dict[str, Any] = {}
         rule_fp = ""
+        disc_receipt = None
+        if state in {"confirmed", "verified"} and obj.get("complete") and "disc_title" in obj:
+            preview, disc_receipt = self._disc_reconciliation(obj, identity, inventory, job_id)
+            if preview:
+                preview["_basis"] = stable_id(PREVIEW_REVISION, self._host_contract(), obj["fingerprint"], identity_key(identity))
         if state in {"confirmed", "verified"} and obj.get("complete") and not any(row.get("type") != "file" for row in obj.get("entries") or []):
             config_fp = fingerprint(inventory.library_roots)
             configuration = getattr(self.adapter, "preview_configuration", None)
@@ -2782,7 +3062,7 @@ class GovernorService:
         if physical_payload.get("_job_id") == job_id and physical_payload.get("source_fp") == obj.get("fingerprint"):
             previous_payload = {**previous_payload, **physical_payload, "_prior_expected": [pair["id"] for pair in previous_payload.get("pairs", []) if "expected" in pair.get("roles", [])]}
         observation: dict[str, Any] = {"rule_fp": rule_fp, "identity_key": identity_key(identity), "source_fp": obj["fingerprint"]}
-        collected = self._complete_relations(obj, histories, preview, inventory, job_id, previous_payload, observations) if obj.get("complete") else previous_payload
+        collected = disc_receipt if disc_receipt is not None else self._complete_relations(obj, histories, preview, inventory, job_id, previous_payload, observations) if obj.get("complete") else previous_payload
         if not obj.get("complete"):
             collected = {**collected, "stale": True, "stale_reason": "source_incomplete"}
         observation.update(collected)
@@ -2917,6 +3197,32 @@ class GovernorService:
             # 身份和官方预览在指纹、规则与目录配置未变化时复用，不再次消耗 AI 或重算路径。
             selected = list(inventory.objects)
             registrations, unmatched = project_registrations(selected, receipts, full_scope=not object_ids and not inventory.errors)
+            membership_reader = getattr(self.adapter, "download_membership", None)
+            if self.task_evidence_enabled and callable(membership_reader):
+                local_paths = {normal_path(row.get("path")) for obj in selected for row in obj.get("entries", [])
+                               if row.get("type") == "file" and row.get("storage") == "local" and is_media_file(row)}
+                try:
+                    membership = self._readonly_call(job_id, "下载任务成员读取", membership_reader, local_paths,
+                                                     timeout=MOVIEPILOT_TIMEOUT_SECONDS)
+                except AuditCancelled:
+                    raise
+                except Exception:
+                    membership = {"status": "read_error", "members": {}}
+                for obj in selected:
+                    registration = registrations[obj["id"]]
+                    videos = [row for row in obj.get("entries", []) if row.get("type") == "file" and is_media_file(row)]
+                    refs = []
+                    for row in videos:
+                        hits = [hit for hit in membership.get("members", {}).get(normal_path(row.get("path")), [])
+                                if row.get("storage") == "local" and hit.get("size") is not None and
+                                hit["size"] == row.get("size")]
+                        if len(hits) == 1:
+                            refs.append({"file_ref": source_ref("local", row["path"]), **hits[0]})
+                    registration["membership_observation"] = membership.get("status")
+                    registration["task_members"] = refs
+                    registration["task_membership"] = ("members_observed" if videos and len(refs) == len(videos)
+                                                       else "partial" if refs else "not_verified")
+                    attach_member_intents(registration, receipts)
             self.ledger.save_observation(job_id, "registration_scope", not object_ids and not inventory.errors, REGISTRATION_SCHEMA,
                 {"scope": "selected" if object_ids else "full_inventory", "inventory_complete": not inventory.errors,
                  "unmatched_pending_receipts": len(unmatched) if not object_ids and not inventory.errors else None,
@@ -2966,8 +3272,8 @@ class GovernorService:
                     saved = self._saved_identity(obj)
                     reused_candidate = bool(mode != "full" and saved and saved["state"] == "candidate" and self._identity_cache_usable(saved, obj))
                     histories = self._histories_for(obj, inventory.histories)
-                    probe = self._resolve_identity(obj, histories, allow_ai=False, force=mode == "full", job_id=job_id,
-                                                   followup_budget=identity_followup_budget)
+                    probe = self._resolve_identity(obj, histories, allow_ai=False, force=mode == "full" or bool(registrations[obj["id"]]["pending"]), job_id=job_id,
+                                                   followup_budget=identity_followup_budget, registration=registrations[obj["id"]])
                     resolved[obj["id"]] = probe
                     if self.ai_enabled and probe[0] not in {"confirmed", "verified"} and probe[3] != "search_error" and not reused_candidate and self._query_packet(obj).get("eligible"):
                         needs_queries.append(obj)
@@ -3124,12 +3430,12 @@ class GovernorService:
         history = [row for row in public if not row["current_job"]]
         public = [row for row in public if row["current_job"]]
         problems = [row for row in public if row["kind"] in {"native_failure", "false_success", "target_occupied", "expected_target_missing"}]
-        notices = [row for row in public if row["kind"] == "additional_entrance"]
+        notices = [row for row in public if row["kind"] in {"additional_entrance", "attachment_notice"}]
         confirmations = [row for row in public if row["kind"] in {"identity_confirmation", "manual_change", "relation_confirmation", "mapping_confirmation", "rule_change", "path_deviation"}]
         errors = [row for row in public if row["kind"] in {"read_error", "preview_error", "preview_unresolved"}]
         normal = []
         snapshots = {row["object_id"]: json.loads(row["payload_json"]) for row in self.ledger.query("SELECT object_id,payload_json FROM observations WHERE kind='adjudication_v1'")}
-        for row in self.ledger.query("SELECT i.*,o.label,o.source_json FROM identities i JOIN objects o ON o.id=i.object_id JOIN observations r ON r.object_id=o.id AND r.kind='relations' AND r.complete=1 JOIN observations p ON p.object_id=o.id AND p.kind='preview' AND p.complete=1 WHERE o.status!='REMOVED' AND NOT EXISTS (SELECT 1 FROM findings f WHERE f.object_id=o.id AND f.status='open' AND f.kind!='additional_entrance')"):
+        for row in self.ledger.query("SELECT i.*,o.label,o.source_json FROM identities i JOIN objects o ON o.id=i.object_id JOIN observations r ON r.object_id=o.id AND r.kind='relations' AND r.complete=1 JOIN observations p ON p.object_id=o.id AND p.kind='preview' AND p.complete=1 WHERE o.status!='REMOVED' AND NOT EXISTS (SELECT 1 FROM findings f WHERE f.object_id=o.id AND f.status='open' AND f.kind NOT IN ('additional_entrance','attachment_notice'))"):
             verdict = snapshots.get(row["object_id"], {})
             if verdict.get("schema_version") == REVISION and verdict.get("basis") == json.loads(row["source_json"]).get("fingerprint") and verdict.get("job_id") == job_id and verdict.get("eligibility", {}).get("normal_allowed") and job_id and checked.get(row["object_id"]) == job_id and (user_confirmed(row) or row["state"] == "verified") and self._identity_cache_usable(row, json.loads(row["source_json"])):
                 physical = verdict.get("physical") or {}
@@ -3315,14 +3621,20 @@ class GovernorService:
         detail = self.detail(object_id)
         if not detail or detail["identity_state"] not in {"confirmed", "verified"}:
             raise ValueError("必须先确认作品身份")
+        if detail["identity_state"] != "confirmed" and (detail.get("identity_audit") or {}).get("decision", {}).get("noncompetitive_unread"):
+            raise ValueError("有未读低相关候选的自动身份仅用于只读对账；修复前需人工确认")
         source_payload = detail["source"]
         obj = source_payload.get("object") or {}
+        if "disc_title" in obj:
+            raise ValueError("原盘目录仅支持只读对账，未授予目录修复合同")
         if not obj.get("complete"):
             raise ValueError("源文件范围尚未读取完整，不能执行修复")
         histories = source_payload.get("histories") or []
         preview = self._official_preview(obj, detail["identity"])
         if (preview.get("mapping") or {}).get("derived_sources"):
             raise ValueError("自动补齐的季集映射本轮仅用于只读核对；尚未授予修复执行合同")
+        if (preview.get("summary") or {}).get("attachment_failed"):
+            raise ValueError("附件预览存在异常，尚未授予修复执行合同")
         if not preview_cache_usable({**preview, "_basis": "repair"}, "repair"):
             raise ValueError("官方预览没有完整成功，不能执行修复")
         latest = latest_histories(histories)
@@ -3493,6 +3805,8 @@ class GovernorService:
         fresh_preview = self._official_preview(obj, plan["identity"])
         if (fresh_preview.get("mapping") or {}).get("derived_sources"):
             raise ValueError("自动补齐的季集映射仅用于只读核对，不能沿旧计划执行媒体写入")
+        if (fresh_preview.get("summary") or {}).get("attachment_failed"):
+            raise ValueError("附件预览存在异常，不能执行媒体写入")
         if not preview_cache_usable({**fresh_preview, "_basis": "execute"}, "execute"):
             raise ValueError("官方预览没有完整成功，不能执行修复")
         fresh_targets = [(normal_path(item.get("source")), str(item.get("target_storage") or "local"), normal_path(item.get("target"))) for item in self._preview_items(fresh_preview)]
@@ -3516,7 +3830,7 @@ class GovernorService:
                     single_source = {**entry["source"], "_governor_exact_file": True}
                     single = self._official_preview({"entries": [entry["source"]], "preview_sources": [single_source]}, plan["identity"])
                     single_items = self._preview_items(single)
-                    if not preview_cache_usable({**single, "_basis": "single"}, "single") or len(single_items) != 1 or (normal_path(single_items[0].get("target")), str(single_items[0].get("target_storage") or "local")) != (normal_path(entry["expected"]), entry.get("target_storage") or "local"):
+                    if (single.get("summary") or {}).get("attachment_failed") or not preview_cache_usable({**single, "_basis": "single"}, "single") or len(single_items) != 1 or (normal_path(single_items[0].get("target")), str(single_items[0].get("target_storage") or "local")) != (normal_path(entry["expected"]), entry.get("target_storage") or "local"):
                         raise RuntimeError("官方单文件预览与确认计划不一致，未执行这一个文件")
                     self.adapter.rebuild({**entry, "current_item": None, "cleanup_attributable": False}, plan["identity"])
                 progress["completed_sources"].append(stable_id(entry["source"].get("storage") or "local", entry["source"].get("path")))

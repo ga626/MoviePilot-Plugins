@@ -5,7 +5,7 @@ import re
 import unicodedata
 from typing import Any, NamedTuple
 
-REVISION = "independent-evidence-v3-file-placement"
+REVISION = "independent-evidence-v4-scoped-review"
 QUERY_REVISION = "source-span-query-v1"
 MAPPING_KEYS = ("season", "episode_group", "epformat", "offset")
 
@@ -57,10 +57,11 @@ def evaluate_candidate(comparison, *, matches=False):
             "contract_error": contract_error, "missing_fields": missing, "contradictions": contradictions}
 
 
-def adjudicate_identity(supported, evaluations, *, pending=(), truncated=False):
+def adjudicate_identity(supported, evaluations, *, pending=(), truncated=False, noncompetitive=()):
     unique = {row["key"]: row for row in supported}
     unknown = sorted({row["key"] for row in evaluations if row["status"] == "unknown"} | set(pending))
-    blocked = [*( ["unknown_competition"] if unknown else []), *( ["candidate_scope_truncated"] if truncated else [])]
+    blocking = sorted(set(unknown) - set(noncompetitive))
+    blocked = [*( ["unknown_competition"] if blocking else []), *( ["candidate_scope_truncated"] if truncated else [])]
     decision = "conflict" if len(unique) > 1 else "supported" if unique else "unresolved"
     if len(unique) == 1 and not blocked:
         decision = "verified"
@@ -68,7 +69,8 @@ def adjudicate_identity(supported, evaluations, *, pending=(), truncated=False):
         blocked.append("multiple_supported_candidates")
     return {"decision": decision, "selected_key": next(iter(unique)) if decision == "verified" else None,
             "supported_candidates": list(unique.values()), "unknown_competitors": unknown,
-            "blocking_competitors": unknown, "blocked_by": blocked, "evaluations": evaluations,
+            "blocking_competitors": blocking, "noncompetitive_unread": sorted(set(unknown) - set(blocking)),
+            "blocked_by": blocked, "evaluations": evaluations,
             "coverage": {"status": "partial" if pending or truncated else "complete",
                          "details_pending": len(pending), "truncated": truncated}}
 
@@ -156,7 +158,7 @@ def build_snapshot(*, identity, mapping, physical, policy, findings, basis, job_
         blocked.append("policy_not_verified")
     if physical.get("status") != "complete":
         blocked.append("physical_not_verified")
-    blocked.extend(row["kind"] for row in findings if row["kind"] != "additional_entrance")
+    blocked.extend(row["kind"] for row in findings if row["kind"] not in {"additional_entrance", "attachment_notice"})
     return {"schema_version": REVISION, "basis": basis, "job_id": job_id, "checked_at": checked_at,
             "identity": identity, "mapping": mapping, "physical": physical, "policy": policy,
             "eligibility": {"readonly_preview_allowed": source_complete and identity.get("decision") in {"verified", "confirmed"},
