@@ -38,7 +38,9 @@ def test_wrong_title_missing_year_does_not_veto_supported_candidate(tmp_path):
 
 def test_budget_retains_supported_and_unchecked(tmp_path):
     adapter, obj, inv, _, identity = audit_fixture(tmp_path)
-    adapter.search = lambda _: [identity, *[{**identity, "media_id": str(n)} for n in range(500, 506)]]
+    # 超过首轮与有界补查的合计预算；不能因新增补查撤回已支持证据。
+    total = G.MAX_IDENTITY_DETAILS + G.MAX_IDENTITY_FOLLOWUPS_PER_OBJECT + 1
+    adapter.search = lambda _: [identity, *[{**identity, "media_id": str(n)} for n in range(500, 500 + total - 1)]]
     adapter.media_info = lambda value: deepcopy(adapter.database) if value["media_id"] == identity["media_id"] else {**adapter.database, "media_id": value["media_id"], "title": "Different Work"}
     service = G.GovernorService(tmp_path / "state", adapter)
     run_scan(service, inv)
