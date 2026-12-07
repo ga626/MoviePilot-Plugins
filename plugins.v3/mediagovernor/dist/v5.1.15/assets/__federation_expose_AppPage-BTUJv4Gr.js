@@ -32,6 +32,20 @@ function mappingCounts (mapping) {
   return result
 }
 
+function discProbeFacts (receipt) {
+  const path = receipt?.path_match?.status;
+  const target = receipt?.target;
+  const relation = receipt?.relation?.status;
+  const matched = path === 'matched';
+  const present = matched && target?.presence === 'present';
+  const file = present && target?.actual_type === 'file';
+  return [
+    { label: '保存的预览路径', value: matched ? '相对路径一致' : path === 'mismatch' ? '路径不一致' : '尚未证实' },
+    { label: '目标实际状态', value: present ? (target.actual_type === 'dir' ? '位置被目录占用' : file ? '文件存在' : '存在，类型未知') : matched && target?.presence === 'confirmed_absent' ? '确认不存在' : '尚未证实' },
+    { label: '与源文件的关系', value: file && relation === 'same' ? '同一文件对象' : file && relation === 'different' ? '不同文件对象' : '尚未证实' }
+  ]
+}
+
 // 只投影既有计数；固定标签、不回显路径或可变的调用参数。
 const stages = [
   ['目录与历史', ['下载目录配置读取', '媒体库目录配置读取', '整理历史读取', '下载目录读取', '目录读取', '源容器读取', '下载根读回']],
@@ -200,120 +214,131 @@ const _hoisted_49 = {
 };
 const _hoisted_50 = {
   key: 3,
+  "aria-label": "原盘单项诊断"
+};
+const _hoisted_51 = ["disabled"];
+const _hoisted_52 = {
+  key: 0,
+  role: "status"
+};
+const _hoisted_53 = { class: "facts" };
+const _hoisted_54 = { class: "notice" };
+const _hoisted_55 = {
+  key: 4,
   "aria-label": "独立证据状态"
 };
-const _hoisted_51 = { class: "notice" };
-const _hoisted_52 = {
+const _hoisted_56 = { class: "notice" };
+const _hoisted_57 = {
   key: 0,
   class: "warning"
 };
-const _hoisted_53 = {
+const _hoisted_58 = {
   key: 1,
   class: "warning"
 };
-const _hoisted_54 = {
+const _hoisted_59 = {
   key: 2,
   class: "warning"
 };
-const _hoisted_55 = { class: "notice" };
-const _hoisted_56 = { class: "notice" };
-const _hoisted_57 = {
+const _hoisted_60 = { class: "notice" };
+const _hoisted_61 = { class: "notice" };
+const _hoisted_62 = {
   key: 3,
   class: "notice"
 };
-const _hoisted_58 = { key: 4 };
-const _hoisted_59 = { key: 0 };
-const _hoisted_60 = ["disabled"];
-const _hoisted_61 = ["disabled"];
-const _hoisted_62 = {
-  key: 5,
-  class: "notice"
-};
-const _hoisted_63 = {
-  key: 4,
-  class: "notice"
-};
-const _hoisted_64 = {
-  key: 5,
-  class: "notice"
-};
-const _hoisted_65 = {
-  key: 6,
-  class: "warning"
-};
-const _hoisted_66 = { key: 7 };
+const _hoisted_63 = { key: 4 };
+const _hoisted_64 = { key: 0 };
+const _hoisted_65 = ["disabled"];
+const _hoisted_66 = ["disabled"];
 const _hoisted_67 = {
-  key: 8,
-  class: "warning"
+  key: 5,
+  class: "notice"
 };
 const _hoisted_68 = {
-  key: 9,
+  key: 5,
   class: "notice"
 };
 const _hoisted_69 = {
-  key: 10,
+  key: 6,
   class: "notice"
 };
 const _hoisted_70 = {
+  key: 7,
+  class: "warning"
+};
+const _hoisted_71 = { key: 8 };
+const _hoisted_72 = {
+  key: 9,
+  class: "warning"
+};
+const _hoisted_73 = {
+  key: 10,
+  class: "notice"
+};
+const _hoisted_74 = {
   key: 11,
   class: "notice"
 };
-const _hoisted_71 = {
+const _hoisted_75 = {
   key: 12,
   class: "notice"
 };
-const _hoisted_72 = ["disabled"];
-const _hoisted_73 = {
-  key: 13,
-  class: "choice-area"
-};
-const _hoisted_74 = {
-  key: 0,
-  class: "warning"
-};
-const _hoisted_75 = {
-  key: 1,
-  class: "warning"
-};
 const _hoisted_76 = {
-  key: 2,
-  class: "warning"
+  key: 13,
+  class: "notice"
 };
-const _hoisted_77 = { key: 3 };
-const _hoisted_78 = ["onClick"];
-const _hoisted_79 = ["value"];
-const _hoisted_80 = ["disabled"];
-const _hoisted_81 = ["disabled"];
-const _hoisted_82 = ["disabled", "onClick"];
-const _hoisted_83 = {
+const _hoisted_77 = ["disabled"];
+const _hoisted_78 = {
   key: 14,
   class: "choice-area"
 };
-const _hoisted_84 = {
+const _hoisted_79 = {
   key: 0,
-  class: "notice"
+  class: "warning"
 };
+const _hoisted_80 = {
+  key: 1,
+  class: "warning"
+};
+const _hoisted_81 = {
+  key: 2,
+  class: "warning"
+};
+const _hoisted_82 = { key: 3 };
+const _hoisted_83 = ["onClick"];
+const _hoisted_84 = ["value"];
 const _hoisted_85 = ["disabled"];
 const _hoisted_86 = ["disabled"];
-const _hoisted_87 = {
-  key: 15,
-  class: "preview"
-};
+const _hoisted_87 = ["disabled", "onClick"];
 const _hoisted_88 = {
+  key: 15,
+  class: "choice-area"
+};
+const _hoisted_89 = {
   key: 0,
   class: "notice"
 };
-const _hoisted_89 = { key: 1 };
-const _hoisted_90 = {
+const _hoisted_90 = ["disabled"];
+const _hoisted_91 = ["disabled"];
+const _hoisted_92 = {
+  key: 16,
+  class: "preview"
+};
+const _hoisted_93 = {
+  key: 0,
+  class: "notice"
+};
+const _hoisted_94 = { key: 1 };
+const _hoisted_95 = {
   key: 2,
   class: "notice"
 };
-const _hoisted_91 = ["disabled"];
-const _hoisted_92 = {
+const _hoisted_96 = ["disabled"];
+const _hoisted_97 = {
   key: 4,
   class: "final-confirm"
 };
-const _hoisted_93 = ["disabled"];
+const _hoisted_98 = ["disabled"];
 
 const {computed,onBeforeUnmount,onMounted,ref} = await importShared('vue');
 
@@ -329,6 +354,8 @@ const busy = ref(false);
 const message = ref('');
 const resultSyncError = ref(false);
 const selected = ref(null);
+const discReceipt = ref(null);
+const discProbing = ref(false);
 const repairPlan = ref(null);
 const confirmingRepair = ref(false);
 const identityQuery = ref('');
@@ -487,6 +514,7 @@ async function cancel () {
 
 async function openItem (item) {
   const revision = ++detailRevision;
+  discReceipt.value = null;
   busy.value = true;
   message.value = '';
   repairPlan.value = null;
@@ -509,6 +537,25 @@ async function openItem (item) {
     failure(error, '没有读到这部作品的证据');
   } finally {
     busy.value = false;
+  }
+}
+
+async function probeDisc () {
+  if (!selected.value?.preview?.disc_readonly || discProbing.value || running.value || !readOnly.value) return
+  const revision = detailRevision;
+  const objectId = selected.value.id;
+  discProbing.value = true;
+  discReceipt.value = null;
+  message.value = '';
+  try {
+    const receipt = await post(`plugin/MediaGovernor/objects/${encodeURIComponent(objectId)}/disc-probe`, {});
+    if (revision !== detailRevision || selected.value?.id !== objectId) return
+    if (receipt?.scope !== 'single_saved_disc_leaf') throw new Error('没有收到单项诊断回执')
+    discReceipt.value = receipt;
+  } catch (error) {
+    if (revision === detailRevision && selected.value?.id === objectId) message.value = '原盘单项诊断未完成，未改变已有结论。';
+  } finally {
+    discProbing.value = false;
   }
 }
 
@@ -624,6 +671,7 @@ async function executeRepair () {
 
 function closeDetail () {
   detailRevision++;
+  discReceipt.value = null;
   selected.value = null;
   repairPlan.value = null;
   confirmingRepair.value = false;
@@ -934,7 +982,7 @@ return (_ctx, _cache) => {
               "aria-label": "关闭",
               onClick: closeDetail
             }, "×"),
-            _cache[53] || (_cache[53] = _createElementVNode("p", { class: "eyebrow" }, "作品证据", -1)),
+            _cache[55] || (_cache[55] = _createElementVNode("p", { class: "eyebrow" }, "作品证据", -1)),
             _createElementVNode("h2", null, _toDisplayString(selected.value.title), 1),
             _createElementVNode("p", _hoisted_45, _toDisplayString(selected.value.finding?.reason), 1),
             (message.value)
@@ -960,12 +1008,38 @@ return (_ctx, _cache) => {
             (selected.value.relations?.stale)
               ? (_openBlock(), _createElementBlock("p", _hoisted_49, "关系记录需要重新核验，本轮尚不能据此确认文件关联。"))
               : _createCommentVNode("", true),
-            (selected.value.adjudication?.schema_version)
+            (selected.value.preview?.disc_readonly && selected.value.relations?.disc_status === 'checked')
               ? (_openBlock(), _createElementBlock("section", _hoisted_50, [
-                  _cache[36] || (_cache[36] = _createElementVNode("h3", null, "各层事实分别保留", -1)),
-                  _createElementVNode("p", _hoisted_51, "身份：" + _toDisplayString(_unref(layerLabel)(selected.value.adjudication.identity?.decision)) + "；季集：" + _toDisplayString(_unref(layerLabel)(selected.value.adjudication.mapping?.status)) + "；物理关系：" + _toDisplayString(_unref(layerLabel)(selected.value.adjudication.physical?.status)) + "；当前策略：" + _toDisplayString(_unref(layerLabel)(selected.value.adjudication.policy?.status)) + "。", 1),
+                  _cache[36] || (_cache[36] = _createElementVNode("h3", null, "原盘单项诊断", -1)),
+                  _cache[37] || (_cache[37] = _createElementVNode("p", { class: "notice" }, "按上次保存的预览，核对一个文件。不会重扫、重新预览或修复整盘。", -1)),
+                  _createElementVNode("button", {
+                    class: "secondary",
+                    disabled: discProbing.value || busy.value || running.value || !readOnly.value,
+                    onClick: probeDisc
+                  }, _toDisplayString(discProbing.value ? '正在核对…' : '核对一个原盘文件'), 9, _hoisted_51),
+                  (discReceipt.value)
+                    ? (_openBlock(), _createElementBlock("div", _hoisted_52, [
+                        _createElementVNode("div", _hoisted_53, [
+                          (_openBlock(true), _createElementBlock(_Fragment, null, _renderList(_unref(discProbeFacts)(discReceipt.value), (fact) => {
+                            return (_openBlock(), _createElementBlock("div", {
+                              key: fact.label
+                            }, [
+                              _createElementVNode("span", null, _toDisplayString(fact.label), 1),
+                              _createElementVNode("b", null, _toDisplayString(fact.value), 1)
+                            ]))
+                          }), 128))
+                        ]),
+                        _createElementVNode("p", _hoisted_54, "查询次数 " + _toDisplayString(discReceipt.value.strict_read_attempts) + "；目标读取 " + _toDisplayString(discReceipt.value.timing_ms?.target ?? '—') + " ms，源读取 " + _toDisplayString(discReceipt.value.timing_ms?.source ?? '—') + " ms。仅代表单个文件和保存的预览，不证明独立硬链接。", 1)
+                      ]))
+                    : _createCommentVNode("", true)
+                ]))
+              : _createCommentVNode("", true),
+            (selected.value.adjudication?.schema_version)
+              ? (_openBlock(), _createElementBlock("section", _hoisted_55, [
+                  _cache[38] || (_cache[38] = _createElementVNode("h3", null, "各层事实分别保留", -1)),
+                  _createElementVNode("p", _hoisted_56, "身份：" + _toDisplayString(_unref(layerLabel)(selected.value.adjudication.identity?.decision)) + "；季集：" + _toDisplayString(_unref(layerLabel)(selected.value.adjudication.mapping?.status)) + "；物理关系：" + _toDisplayString(_unref(layerLabel)(selected.value.adjudication.physical?.status)) + "；当前策略：" + _toDisplayString(_unref(layerLabel)(selected.value.adjudication.policy?.status)) + "。", 1),
                   (selected.value.adjudication.stale)
-                    ? (_openBlock(), _createElementBlock("p", _hoisted_52, "这份分层记录的版本或源范围已经变化，需要重新核验，不能当作当前结论。"))
+                    ? (_openBlock(), _createElementBlock("p", _hoisted_57, "这份分层记录的版本或源范围已经变化，需要重新核验，不能当作当前结论。"))
                     : _createCommentVNode("", true),
                   (_openBlock(true), _createElementBlock(_Fragment, null, _renderList(selected.value.supported_candidates || [], (candidate) => {
                     return (_openBlock(), _createElementBlock("p", {
@@ -974,18 +1048,18 @@ return (_ctx, _cache) => {
                     }, "已有证据支持：" + _toDisplayString(candidate.identity?.title || candidate.key) + "。支持结果不会因其他层未知而消失，也不等于已经允许修复。", 1))
                   }), 128)),
                   (selected.value.adjudication.identity?.unknown_competitors?.length)
-                    ? (_openBlock(), _createElementBlock("p", _hoisted_53, "仍有 " + _toDisplayString(selected.value.adjudication.identity.unknown_competitors.length) + " 个相关未知竞争候选；已支持身份保留，暂不自动选中。", 1))
+                    ? (_openBlock(), _createElementBlock("p", _hoisted_58, "仍有 " + _toDisplayString(selected.value.adjudication.identity.unknown_competitors.length) + " 个相关未知竞争候选；已支持身份保留，暂不自动选中。", 1))
                     : _createCommentVNode("", true),
                   (selected.value.adjudication.identity?.coverage?.details_pending)
-                    ? (_openBlock(), _createElementBlock("p", _hoisted_54, "候选详情尚有 " + _toDisplayString(selected.value.adjudication.identity.coverage.details_pending) + " 项未查完；这不是没有匹配。", 1))
+                    ? (_openBlock(), _createElementBlock("p", _hoisted_59, "候选详情尚有 " + _toDisplayString(selected.value.adjudication.identity.coverage.details_pending) + " 项未查完；这不是没有匹配。", 1))
                     : _createCommentVNode("", true),
-                  _createElementVNode("p", _hoisted_55, "已证实同对象 " + _toDisplayString(selected.value.adjudication.physical?.same_object_pairs || 0) + " 对，其中独立硬链接已核 " + _toDisplayString(selected.value.adjudication.physical?.verified_pairs || 0) + " 对。公开接口不能区分软链接或路径别名时，不扩大结论。", 1),
-                  _createElementVNode("p", _hoisted_56, "预期位置已关联 " + _toDisplayString(selected.value.adjudication.physical?.expected_associated || 0) + " 项，明确缺失 " + _toDisplayString(selected.value.adjudication.physical?.expected_missing || 0) + " 项，另处已关联 " + _toDisplayString(selected.value.adjudication.physical?.other_associated || 0) + " 对。目标缺失不代表全库没有整理。", 1),
+                  _createElementVNode("p", _hoisted_60, "已证实同对象 " + _toDisplayString(selected.value.adjudication.physical?.same_object_pairs || 0) + " 对，其中独立硬链接已核 " + _toDisplayString(selected.value.adjudication.physical?.verified_pairs || 0) + " 对。公开接口不能区分软链接或路径别名时，不扩大结论。", 1),
+                  _createElementVNode("p", _hoisted_61, "预期位置已关联 " + _toDisplayString(selected.value.adjudication.physical?.expected_associated || 0) + " 项，明确缺失 " + _toDisplayString(selected.value.adjudication.physical?.expected_missing || 0) + " 项，另处已关联 " + _toDisplayString(selected.value.adjudication.physical?.other_associated || 0) + " 对。目标缺失不代表全库没有整理。", 1),
                   (selected.value.adjudication.mapping?.per_file?.length)
-                    ? (_openBlock(), _createElementBlock("p", _hoisted_57, "逐文件季集：已核 " + _toDisplayString(_unref(mappingCounts)(selected.value.adjudication.mapping).complete) + " 项，冲突 " + _toDisplayString(_unref(mappingCounts)(selected.value.adjudication.mapping).conflict) + " 项，待查 " + _toDisplayString(_unref(mappingCounts)(selected.value.adjudication.mapping).pending) + " 项，不适用 " + _toDisplayString(_unref(mappingCounts)(selected.value.adjudication.mapping).notApplicable) + " 项。一项冲突不撤回其他文件的结果。", 1))
+                    ? (_openBlock(), _createElementBlock("p", _hoisted_62, "逐文件季集：已核 " + _toDisplayString(_unref(mappingCounts)(selected.value.adjudication.mapping).complete) + " 项，冲突 " + _toDisplayString(_unref(mappingCounts)(selected.value.adjudication.mapping).conflict) + " 项，待查 " + _toDisplayString(_unref(mappingCounts)(selected.value.adjudication.mapping).pending) + " 项，不适用 " + _toDisplayString(_unref(mappingCounts)(selected.value.adjudication.mapping).notApplicable) + " 项。一项冲突不撤回其他文件的结果。", 1))
                     : _createCommentVNode("", true),
                   (placementByRef.value.size)
-                    ? (_openBlock(), _createElementBlock("details", _hoisted_58, [
+                    ? (_openBlock(), _createElementBlock("details", _hoisted_63, [
                         _createElementVNode("summary", null, "逐文件归档核对（" + _toDisplayString(placementByRef.value.size) + " 项）", 1),
                         (_openBlock(true), _createElementBlock(_Fragment, null, _renderList(visibleFiles.value.filter(row => placementByRef.value.has(row.ref)), (file) => {
                           return (_openBlock(), _createElementBlock("p", {
@@ -993,32 +1067,32 @@ return (_ctx, _cache) => {
                           }, _toDisplayString(file.name) + "：" + _toDisplayString(placementLabels[placementByRef.value.get(file.ref).status]) + "；另有关联 " + _toDisplayString(placementByRef.value.get(file.ref).other_associated) + " 个 ", 1))
                         }), 128)),
                         (selected.value.files.length > 100)
-                          ? (_openBlock(), _createElementBlock("div", _hoisted_59, [
+                          ? (_openBlock(), _createElementBlock("div", _hoisted_64, [
                               _createElementVNode("button", {
                                 class: "secondary",
                                 disabled: filePage.value === 0,
                                 onClick: _cache[2] || (_cache[2] = $event => (filePage.value--))
-                              }, "上一页", 8, _hoisted_60),
+                              }, "上一页", 8, _hoisted_65),
                               _createTextVNode(" 第 " + _toDisplayString(filePage.value + 1) + " 页 ", 1),
                               _createElementVNode("button", {
                                 class: "secondary",
                                 disabled: (filePage.value + 1) * 100 >= selected.value.files.length,
                                 onClick: _cache[3] || (_cache[3] = $event => (filePage.value++))
-                              }, "下一页", 8, _hoisted_61)
+                              }, "下一页", 8, _hoisted_66)
                             ]))
                           : _createCommentVNode("", true)
                       ]))
                     : _createCommentVNode("", true),
                   (selected.value.query_extraction?.status !== 'not_requested')
-                    ? (_openBlock(), _createElementBlock("p", _hoisted_62, "AI 搜索词提取：" + _toDisplayString(({ queries: '已提取搜索词，不代表数据库验证通过', empty: '无可提取线索', unsupported: '公开能力不支持', timeout: '已超时', error: '调用错误', format_error: '输出格式或片段不合规', authentication_error: '密钥认证失败', permission_error: '没有访问权限', rate_limited: '服务商限流', request_rejected: '协议或参数被拒绝', endpoint_or_model_unavailable: '接口或模型不存在', network_error: '网络连接失败', budget_deferred: '本轮预算用完，尚未尝试' })[selected.value.query_extraction?.status] || '尚未请求') + "。模型只提供搜索线索，不决定身份。", 1))
+                    ? (_openBlock(), _createElementBlock("p", _hoisted_67, "AI 搜索词提取：" + _toDisplayString(({ queries: '已提取搜索词，不代表数据库验证通过', empty: '无可提取线索', unsupported: '公开能力不支持', timeout: '已超时', error: '调用错误', format_error: '输出格式或片段不合规', authentication_error: '密钥认证失败', permission_error: '没有访问权限', rate_limited: '服务商限流', request_rejected: '协议或参数被拒绝', endpoint_or_model_unavailable: '接口或模型不存在', network_error: '网络连接失败', budget_deferred: '本轮预算用完，尚未尝试' })[selected.value.query_extraction?.status] || '尚未请求') + "。模型只提供搜索线索，不决定身份。", 1))
                     : _createCommentVNode("", true)
                 ]))
               : _createCommentVNode("", true),
             (selected.value.identity_state === 'verified')
-              ? (_openBlock(), _createElementBlock("p", _hoisted_63, "数据库核验时间：" + _toDisplayString(selected.value.identity_audit?.checked_at || '未知') + "。缓存绑定当前源指纹与核验策略，最长复用 24 小时；文件变化或核验失效后会重新检查。", 1))
+              ? (_openBlock(), _createElementBlock("p", _hoisted_68, "数据库核验时间：" + _toDisplayString(selected.value.identity_audit?.checked_at || '未知') + "。缓存绑定当前源指纹与核验策略，最长复用 24 小时；文件变化或核验失效后会重新检查。", 1))
               : _createCommentVNode("", true),
             (selected.value.registration && !selected.value.registration.stale)
-              ? (_openBlock(), _createElementBlock("p", _hoisted_64, [
+              ? (_openBlock(), _createElementBlock("p", _hoisted_69, [
                   _createTextVNode(" 源文件登记：" + _toDisplayString(selected.value.registration.observed_file_count) + " 个路径" + _toDisplayString(selected.value.registration.source_inventory === 'incomplete' ? '（范围未读完）' : '') + "。 ", 1),
                   (selected.value.registration.intent_status === 'competing_intents')
                     ? (_openBlock(), _createElementBlock(_Fragment, { key: 0 }, [
@@ -1044,11 +1118,11 @@ return (_ctx, _cache) => {
                 ]))
               : _createCommentVNode("", true),
             (selected.value.digest?.episode_mapping_review)
-              ? (_openBlock(), _createElementBlock("p", _hoisted_65, "作品身份与季集映射分开核验：存在推断集号，官方预览映射状态为 " + _toDisplayString(selected.value.preview?.mapping?.status || '尚未核对') + "；身份通过不代表集号已通过。", 1))
+              ? (_openBlock(), _createElementBlock("p", _hoisted_70, "作品身份与季集映射分开核验：存在推断集号，官方预览映射状态为 " + _toDisplayString(selected.value.preview?.mapping?.status || '尚未核对') + "；身份通过不代表集号已通过。", 1))
               : _createCommentVNode("", true),
             (selected.value.identity_audit?.detail_comparisons?.length)
-              ? (_openBlock(), _createElementBlock("details", _hoisted_66, [
-                  _cache[37] || (_cache[37] = _createElementVNode("summary", null, "数据库详情字段核对（不含原始详情）", -1)),
+              ? (_openBlock(), _createElementBlock("details", _hoisted_71, [
+                  _cache[39] || (_cache[39] = _createElementVNode("summary", null, "数据库详情字段核对（不含原始详情）", -1)),
                   (_openBlock(true), _createElementBlock(_Fragment, null, _renderList(selected.value.identity_audit.detail_comparisons, (receipt, index) => {
                     return (_openBlock(), _createElementBlock("p", {
                       key: index,
@@ -1058,25 +1132,25 @@ return (_ctx, _cache) => {
                 ]))
               : _createCommentVNode("", true),
             (selected.value.relations?.coverage?.unsupported_source_count)
-              ? (_openBlock(), _createElementBlock("p", _hoisted_67, _toDisplayString(selected.value.relations.coverage.unsupported_source_count) + " 个原盘或目录未进入逐文件配对；当前合同不支持其物理关系，不会算成正常或整理失败。", 1))
+              ? (_openBlock(), _createElementBlock("p", _hoisted_72, _toDisplayString(selected.value.relations.coverage.unsupported_source_count) + " 个原盘或目录未进入逐文件配对；当前合同不支持其物理关系，不会算成正常或整理失败。", 1))
               : _createCommentVNode("", true),
             (selected.value.relations?.disc_status === 'checked')
-              ? (_openBlock(), _createElementBlock("p", _hoisted_68, "原盘按官方预期目录核对 " + _toDisplayString(selected.value.relations.coverage.disc_leaf_count) + " 个结构文件；不代表播放或独立硬链接类型通过，不提供原盘修复。", 1))
+              ? (_openBlock(), _createElementBlock("p", _hoisted_73, "原盘按官方预期目录核对 " + _toDisplayString(selected.value.relations.coverage.disc_leaf_count) + " 个结构文件；不代表播放或独立硬链接类型通过，不提供原盘修复。", 1))
               : _createCommentVNode("", true),
             (selected.value.identity_audit?.decision?.noncompetitive_unread?.length)
-              ? (_openBlock(), _createElementBlock("p", _hoisted_69, "另有 " + _toDisplayString(selected.value.identity_audit.decision.noncompetitive_unread.length) + " 个标题不相交的低相关候选未读取详情，已保留供审核。", 1))
+              ? (_openBlock(), _createElementBlock("p", _hoisted_74, "另有 " + _toDisplayString(selected.value.identity_audit.decision.noncompetitive_unread.length) + " 个标题不相交的低相关候选未读取详情，已保留供审核。", 1))
               : _createCommentVNode("", true),
             (selected.value.relations?.coverage)
-              ? (_openBlock(), _createElementBlock("p", _hoisted_70, "候选已记录 " + _toDisplayString(selected.value.relations.pairs?.length || 0) + " 对，本轮已查 " + _toDisplayString(selected.value.relations.coverage.checked_pairs || 0) + " 对，待查 " + _toDisplayString(selected.value.relations.coverage.pending_pairs || 0) + " 对。" + _toDisplayString(selected.value.relations.coverage.note), 1))
+              ? (_openBlock(), _createElementBlock("p", _hoisted_75, "候选已记录 " + _toDisplayString(selected.value.relations.pairs?.length || 0) + " 对，本轮已查 " + _toDisplayString(selected.value.relations.coverage.checked_pairs || 0) + " 对，待查 " + _toDisplayString(selected.value.relations.coverage.pending_pairs || 0) + " 对。" + _toDisplayString(selected.value.relations.coverage.note), 1))
               : _createCommentVNode("", true),
             (selected.value.relations?.coverage)
-              ? (_openBlock(), _createElementBlock("p", _hoisted_71, "源视频 " + _toDisplayString(selected.value.relations.coverage.source_video_count ?? '未知') + " 个，已证实关联 " + _toDisplayString(selected.value.relations.coverage.linked_source_count ?? '未知') + " 个，未关联或未证实 " + _toDisplayString(selected.value.relations.coverage.unlinked_or_unproven_sources ?? '未知') + " 个；候选对数不是已覆盖视频数。", 1))
+              ? (_openBlock(), _createElementBlock("p", _hoisted_76, "源视频 " + _toDisplayString(selected.value.relations.coverage.source_video_count ?? '未知') + " 个，已证实关联 " + _toDisplayString(selected.value.relations.coverage.linked_source_count ?? '未知') + " 个，未关联或未证实 " + _toDisplayString(selected.value.relations.coverage.unlinked_or_unproven_sources ?? '未知') + " 个；候选对数不是已覆盖视频数。", 1))
               : _createCommentVNode("", true),
             _createElementVNode("form", {
               class: "choice-area",
               onSubmit: _withModifiers(searchCandidates, ["prevent"])
             }, [
-              _cache[38] || (_cache[38] = _createElementVNode("label", { for: "identity-query" }, "搜索正确作品（不使用 AI）", -1)),
+              _cache[40] || (_cache[40] = _createElementVNode("label", { for: "identity-query" }, "搜索正确作品（不使用 AI）", -1)),
               _withDirectives(_createElementVNode("input", {
                 id: "identity-query",
                 "onUpdate:modelValue": _cache[4] || (_cache[4] = $event => ((identityQuery).value = $event)),
@@ -1089,22 +1163,22 @@ return (_ctx, _cache) => {
               _createElementVNode("button", {
                 class: "secondary",
                 disabled: busy.value || previewing.value
-              }, "查询数据库候选", 8, _hoisted_72)
+              }, "查询数据库候选", 8, _hoisted_77)
             ], 32),
             (!identityReady.value || choosingIdentity.value)
-              ? (_openBlock(), _createElementBlock("section", _hoisted_73, [
-                  _cache[47] || (_cache[47] = _createElementVNode("h3", null, "请选择正确作品", -1)),
-                  _cache[48] || (_cache[48] = _createElementVNode("p", { class: "notice" }, "证据明确的作品会自动核验，不要求逐部点击。这里保留尚未解决的歧义；你也可补充搜索词或纠正候选。原生识别、历史与 AI 都不能直接决定身份。", -1)),
+              ? (_openBlock(), _createElementBlock("section", _hoisted_78, [
+                  _cache[49] || (_cache[49] = _createElementVNode("h3", null, "请选择正确作品", -1)),
+                  _cache[50] || (_cache[50] = _createElementVNode("p", { class: "notice" }, "证据明确的作品会自动核验，不要求逐部点击。这里保留尚未解决的歧义；你也可补充搜索词或纠正候选。原生识别、历史与 AI 都不能直接决定身份。", -1)),
                   (!selected.value.source?.object?.complete)
-                    ? (_openBlock(), _createElementBlock("p", _hoisted_74, "源文件尚未读取完整，请重新检查后再确认身份。"))
+                    ? (_openBlock(), _createElementBlock("p", _hoisted_79, "源文件尚未读取完整，请重新检查后再确认身份。"))
                     : _createCommentVNode("", true),
                   (!selected.value.candidates.length)
-                    ? (_openBlock(), _createElementBlock("p", _hoisted_75, "尚无可用候选。可以在上方搜索作品；本项不会被算成正常。"))
+                    ? (_openBlock(), _createElementBlock("p", _hoisted_80, "尚无可用候选。可以在上方搜索作品；本项不会被算成正常。"))
                     : _createCommentVNode("", true),
                   _createElementVNode("details", null, [
-                    _cache[43] || (_cache[43] = _createElementVNode("summary", null, "季集映射（可选，0 表示特别篇）", -1)),
+                    _cache[45] || (_cache[45] = _createElementVNode("summary", null, "季集映射（可选，0 表示特别篇）", -1)),
                     _createElementVNode("label", null, [
-                      _cache[39] || (_cache[39] = _createTextVNode("固定季度 ", -1)),
+                      _cache[41] || (_cache[41] = _createTextVNode("固定季度 ", -1)),
                       _withDirectives(_createElementVNode("input", {
                         "onUpdate:modelValue": _cache[5] || (_cache[5] = $event => ((mappingSeason).value = $event)),
                         type: "number",
@@ -1116,7 +1190,7 @@ return (_ctx, _cache) => {
                       ])
                     ]),
                     _createElementVNode("label", null, [
-                      _cache[40] || (_cache[40] = _createTextVNode("官方剧集组 ID ", -1)),
+                      _cache[42] || (_cache[42] = _createTextVNode("官方剧集组 ID ", -1)),
                       _withDirectives(_createElementVNode("input", {
                         "onUpdate:modelValue": _cache[6] || (_cache[6] = $event => ((mappingGroup).value = $event)),
                         maxlength: "200"
@@ -1125,7 +1199,7 @@ return (_ctx, _cache) => {
                       ])
                     ]),
                     _createElementVNode("label", null, [
-                      _cache[41] || (_cache[41] = _createTextVNode("官方集数识别格式 ", -1)),
+                      _cache[43] || (_cache[43] = _createTextVNode("官方集数识别格式 ", -1)),
                       _withDirectives(_createElementVNode("input", {
                         "onUpdate:modelValue": _cache[7] || (_cache[7] = $event => ((mappingFormat).value = $event)),
                         maxlength: "200"
@@ -1134,7 +1208,7 @@ return (_ctx, _cache) => {
                       ])
                     ]),
                     _createElementVNode("label", null, [
-                      _cache[42] || (_cache[42] = _createTextVNode("集数偏移 ", -1)),
+                      _cache[44] || (_cache[44] = _createTextVNode("集数偏移 ", -1)),
                       _withDirectives(_createElementVNode("input", {
                         "onUpdate:modelValue": _cache[8] || (_cache[8] = $event => ((mappingOffset).value = $event)),
                         maxlength: "30"
@@ -1142,21 +1216,21 @@ return (_ctx, _cache) => {
                         [_vModelText, mappingOffset.value]
                       ])
                     ]),
-                    _cache[44] || (_cache[44] = _createElementVNode("p", { class: "notice" }, "只在默认季集不适用时填写；确认后会同作品身份一起保存，并用于官方预览和执行。", -1))
+                    _cache[46] || (_cache[46] = _createElementVNode("p", { class: "notice" }, "只在默认季集不适用时填写；确认后会同作品身份一起保存，并用于官方预览和执行。", -1))
                   ]),
                   (selected.value.digest?.episode_mapping_review)
-                    ? (_openBlock(), _createElementBlock("p", _hoisted_76, "部分裸集号依据同容器共同标题归纳，仅用于搜索；执行集号仍须检查官方预览，必要时设置映射。"))
+                    ? (_openBlock(), _createElementBlock("p", _hoisted_81, "部分裸集号依据同容器共同标题归纳，仅用于搜索；执行集号仍须检查官方预览，必要时设置映射。"))
                     : _createCommentVNode("", true),
                   (selected.value.digest?.membership_review_required)
-                    ? (_openBlock(), _createElementBlock("fieldset", _hoisted_77, [
-                        _cache[45] || (_cache[45] = _createElementVNode("legend", null, "这里有多组标题线索：请先选出属于同一作品的文件", -1)),
+                    ? (_openBlock(), _createElementBlock("fieldset", _hoisted_82, [
+                        _cache[47] || (_cache[47] = _createElementVNode("legend", null, "这里有多组标题线索：请先选出属于同一作品的文件", -1)),
                         (_openBlock(true), _createElementBlock(_Fragment, null, _renderList(selected.value.file_groups || [], (group) => {
                           return (_openBlock(), _createElementBlock("button", {
                             key: group.hint,
                             type: "button",
                             class: "secondary",
                             onClick: $event => (selectedFileRefs.value = [...new Set([...selectedFileRefs.value, ...group.refs])])
-                          }, "选择 " + _toDisplayString(group.hint) + "（" + _toDisplayString(group.count) + " 个）", 9, _hoisted_78))
+                          }, "选择 " + _toDisplayString(group.hint) + "（" + _toDisplayString(group.count) + " 个）", 9, _hoisted_83))
                         }), 128)),
                         _createElementVNode("button", {
                           type: "button",
@@ -1171,7 +1245,7 @@ return (_ctx, _cache) => {
                               "onUpdate:modelValue": _cache[10] || (_cache[10] = $event => ((selectedFileRefs).value = $event)),
                               type: "checkbox",
                               value: file.ref
-                            }, null, 8, _hoisted_79), [
+                            }, null, 8, _hoisted_84), [
                               [_vModelCheckbox, selectedFileRefs.value]
                             ]),
                             _createTextVNode(" " + _toDisplayString(file.name), 1)
@@ -1182,15 +1256,15 @@ return (_ctx, _cache) => {
                             class: "secondary",
                             disabled: filePage.value === 0,
                             onClick: _cache[11] || (_cache[11] = $event => (filePage.value--))
-                          }, "上一页", 8, _hoisted_80),
+                          }, "上一页", 8, _hoisted_85),
                           _createTextVNode(" 第 " + _toDisplayString(filePage.value + 1) + " 页 ", 1),
                           _createElementVNode("button", {
                             class: "secondary",
                             disabled: (filePage.value + 1) * 100 >= selected.value.files.length,
                             onClick: _cache[12] || (_cache[12] = $event => (filePage.value++))
-                          }, "下一页", 8, _hoisted_81)
+                          }, "下一页", 8, _hoisted_86)
                         ]),
-                        _cache[46] || (_cache[46] = _createElementVNode("p", { class: "notice" }, "未选择的文件会继续保留在待确认区，不会遗漏或跟着这部作品整理。", -1))
+                        _cache[48] || (_cache[48] = _createElementVNode("p", { class: "notice" }, "未选择的文件会继续保留在待确认区，不会遗漏或跟着这部作品整理。", -1))
                       ]))
                     : _createCommentVNode("", true),
                   (_openBlock(true), _createElementBlock(_Fragment, null, _renderList(selected.value.candidates, (candidate) => {
@@ -1202,30 +1276,30 @@ return (_ctx, _cache) => {
                     }, [
                       _createElementVNode("b", null, _toDisplayString(candidate.title || candidate.original_title || '未命名候选'), 1),
                       _createElementVNode("span", null, _toDisplayString(candidate.year || '年份未知') + " · " + _toDisplayString(candidate.media_type) + " · " + _toDisplayString(candidate.media_source) + "/" + _toDisplayString(candidate.media_id), 1)
-                    ], 8, _hoisted_82))
+                    ], 8, _hoisted_87))
                   }), 128))
                 ]))
-              : (_openBlock(), _createElementBlock("section", _hoisted_83, [
+              : (_openBlock(), _createElementBlock("section", _hoisted_88, [
                   _createElementVNode("h3", null, _toDisplayString(selected.value.identity.title || selected.value.identity.original_title), 1),
                   _createElementVNode("p", null, _toDisplayString(selected.value.identity.year || '年份未知') + " · " + _toDisplayString(selected.value.identity.media_type) + " · " + _toDisplayString(selected.value.identity.media_source) + "/" + _toDisplayString(selected.value.identity.media_id), 1),
                   (selected.value.identity_state === 'verified')
-                    ? (_openBlock(), _createElementBlock("p", _hoisted_84, "自动核验只表示源文件命名证据与数据库相符，不代表视频内容鉴定或整剧下载完整。可据此进行只读对账，是否完成以该项结果为准；自动核验不授予媒体修复许可。"))
+                    ? (_openBlock(), _createElementBlock("p", _hoisted_89, "自动核验只表示源文件命名证据与数据库相符，不代表视频内容鉴定或整剧下载完整。可据此进行只读对账，是否完成以该项结果为准；自动核验不授予媒体修复许可。"))
                     : _createCommentVNode("", true),
                   _createElementVNode("button", {
                     class: "secondary",
                     disabled: busy.value || previewing.value,
                     onClick: editIdentity
-                  }, "身份或季集不对？纠正它", 8, _hoisted_85),
+                  }, "身份或季集不对？纠正它", 8, _hoisted_90),
                   _createElementVNode("button", {
                     class: "primary",
                     disabled: busy.value || previewing.value || !selected.value.source?.object?.complete,
                     onClick: previewRepair
-                  }, _toDisplayString(previewing.value ? '正在后台生成只读预览…' : '重新读取并生成修复预览'), 9, _hoisted_86)
+                  }, _toDisplayString(previewing.value ? '正在后台生成只读预览…' : '重新读取并生成修复预览'), 9, _hoisted_91)
                 ])),
             (repairPlan.value)
-              ? (_openBlock(), _createElementBlock("section", _hoisted_87, [
-                  _cache[50] || (_cache[50] = _createElementVNode("h3", null, "整理前后对比", -1)),
-                  _cache[51] || (_cache[51] = _createElementVNode("div", { class: "compare-head" }, [
+              ? (_openBlock(), _createElementBlock("section", _hoisted_92, [
+                  _cache[52] || (_cache[52] = _createElementVNode("h3", null, "整理前后对比", -1)),
+                  _cache[53] || (_cache[53] = _createElementVNode("div", { class: "compare-head" }, [
                     _createElementVNode("b", null, "原文件"),
                     _createElementVNode("b", null, "当前硬链接"),
                     _createElementVNode("b", null, "修复后")
@@ -1240,31 +1314,31 @@ return (_ctx, _cache) => {
                       _createElementVNode("span", null, _toDisplayString(row.expected) + " · " + _toDisplayString(row.action === 'keep' ? '保留，不重建' : '建立新链接'), 1)
                     ]))
                   }), 128)),
-                  _cache[52] || (_cache[52] = _createElementVNode("p", { class: "warning" }, "先由 MoviePilot 建立缺少的新链接，全部回读证实后，才用官方单文件删除清理获准的旧入口。不清理父目录，不删除原始下载；执行失败会保留部分完成回执。", -1)),
+                  _cache[54] || (_cache[54] = _createElementVNode("p", { class: "warning" }, "先由 MoviePilot 建立缺少的新链接，全部回读证实后，才用官方单文件删除清理获准的旧入口。不清理父目录，不删除原始下载；执行失败会保留部分完成回执。", -1)),
                   (repairPlan.value.unplanned_files?.length)
-                    ? (_openBlock(), _createElementBlock("p", _hoisted_88, "另有 " + _toDisplayString(repairPlan.value.unplanned_files.length) + " 个附件或不支持的项目未列入官方计划，本次不会擅自处理。", 1))
+                    ? (_openBlock(), _createElementBlock("p", _hoisted_93, "另有 " + _toDisplayString(repairPlan.value.unplanned_files.length) + " 个附件或不支持的项目未列入官方计划，本次不会擅自处理。", 1))
                     : _createCommentVNode("", true),
                   (repairPlan.value.entries.some(row => row.cleanup_attributable))
-                    ? (_openBlock(), _createElementBlock("label", _hoisted_89, [
+                    ? (_openBlock(), _createElementBlock("label", _hoisted_94, [
                         _withDirectives(_createElementVNode("input", {
                           "onUpdate:modelValue": _cache[13] || (_cache[13] = $event => ((cleanupApproved).value = $event)),
                           type: "checkbox"
                         }, null, 512), [
                           [_vModelCheckbox, cleanupApproved.value]
                         ]),
-                        _cache[49] || (_cache[49] = _createTextVNode(" 我另外同意清理预览中列出的旧入口", -1))
+                        _cache[51] || (_cache[51] = _createTextVNode(" 我另外同意清理预览中列出的旧入口", -1))
                       ]))
                     : _createCommentVNode("", true),
                   (readOnly.value)
-                    ? (_openBlock(), _createElementBlock("p", _hoisted_90, "这是只读预览，不会执行。完成只读验收并获单项许可后，才在设置中关闭只读模式。"))
+                    ? (_openBlock(), _createElementBlock("p", _hoisted_95, "这是只读预览，不会执行。完成只读验收并获单项许可后，才在设置中关闭只读模式。"))
                     : (!confirmingRepair.value)
                       ? (_openBlock(), _createElementBlock("button", {
                           key: 3,
                           class: "danger",
                           disabled: busy.value || needsCleanupApproval.value,
                           onClick: _cache[14] || (_cache[14] = $event => (confirmingRepair.value = true))
-                        }, "继续到最终确认", 8, _hoisted_91))
-                      : (_openBlock(), _createElementBlock("div", _hoisted_92, [
+                        }, "继续到最终确认", 8, _hoisted_96))
+                      : (_openBlock(), _createElementBlock("div", _hoisted_97, [
                           _createElementVNode("b", null, "确认按 " + _toDisplayString(selected.value.identity.title) + "（" + _toDisplayString(selected.value.identity.year) + " · " + _toDisplayString(selected.value.identity.media_type) + " · " + _toDisplayString(selected.value.identity.media_source) + "/" + _toDisplayString(selected.value.identity.media_id) + "）执行此计划？", 1),
                           _createElementVNode("button", {
                             class: "secondary",
@@ -1274,7 +1348,7 @@ return (_ctx, _cache) => {
                             class: "danger",
                             disabled: busy.value || readOnly.value || needsCleanupApproval.value,
                             onClick: executeRepair
-                          }, "确认修复", 8, _hoisted_93)
+                          }, "确认修复", 8, _hoisted_98)
                         ]))
                 ]))
               : _createCommentVNode("", true)
@@ -1286,6 +1360,6 @@ return (_ctx, _cache) => {
 }
 
 };
-const AppPage = /*#__PURE__*/_export_sfc(_sfc_main, [['__scopeId',"data-v-eff30117"]]);
+const AppPage = /*#__PURE__*/_export_sfc(_sfc_main, [['__scopeId',"data-v-9213c464"]]);
 
 export { AppPage as default };
