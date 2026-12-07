@@ -27,7 +27,7 @@ class MediaGovernor(_PluginBase):
     plugin_name = "媒体治理"
     plugin_desc = "逐作品核对当前文件与 MoviePilot 应有结果，找出整理失败和假成功。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "5.1.14"
+    plugin_version = "5.1.15"
     plugin_author = "MoviePilotMediaGovernor contributors"
     author_url = ""
     plugin_config_prefix = "mediagovernor_"
@@ -63,7 +63,7 @@ class MediaGovernor(_PluginBase):
 
     @staticmethod
     def get_render_mode() -> tuple[str, str]:
-        return "vue", "dist/v5.1.14/assets"
+        return "vue", "dist/v5.1.15/assets"
 
     def get_sidebar_nav(self) -> list[dict[str, Any]]:
         return []
@@ -83,6 +83,7 @@ class MediaGovernor(_PluginBase):
             {"path": "/audit/status", "endpoint": self.api_audit_status, "methods": ["GET"], "auth": "bear", "summary": "读取后端检查任务状态", "response_model": GovernorResponse},
             {"path": "/findings", "endpoint": self.api_findings, "methods": ["GET"], "auth": "bear", "summary": "读取问题、待确认项和读取错误", "response_model": GovernorResponse},
             {"path": "/objects/{object_id}", "endpoint": self.api_object, "methods": ["GET"], "auth": "bear", "summary": "读取单项私有证据", "response_model": GovernorResponse},
+            {"path": "/objects/{object_id}/disc-probe", "endpoint": self.api_disc_probe, "methods": ["POST"], "auth": "bear", "summary": "只读核对原盘的一个已保存文件对", "response_model": GovernorResponse},
             {"path": "/identity/confirm", "endpoint": self.api_identity_confirm, "methods": ["POST"], "auth": "bear", "summary": "保存一次用户确认的作品身份", "response_model": GovernorResponse},
             {"path": "/identity/search", "endpoint": self.api_identity_search, "methods": ["POST"], "auth": "bear", "summary": "按用户输入回查作品数据库候选，不使用 AI", "response_model": GovernorResponse},
             {"path": "/repair/{object_id}", "endpoint": self.api_repair, "methods": ["POST"], "auth": "bear", "summary": "重新预览或执行单项官方重建", "response_model": GovernorResponse},
@@ -111,6 +112,15 @@ class MediaGovernor(_PluginBase):
         if not detail:
             return GovernorResponse(success=False, message="这部作品已经不存在，请重新检查")
         return GovernorResponse(success=True, data=detail)
+
+    async def api_disc_probe(self, object_id: str) -> GovernorResponse:
+        if not self._enabled:
+            return GovernorResponse(success=False, message="插件已停用，不能读取文件")
+        try:
+            result = await asyncio.to_thread(self._service.disc_probe, object_id)
+            return GovernorResponse(success=True, data=result)
+        except Exception:  # noqa: BLE001 - 不回传存储内部异常和路径
+            return GovernorResponse(success=False, message="单项诊断未完成，请核对作品条目和已保存的预览")
 
     async def api_identity_confirm(self, request: Request) -> GovernorResponse:
         try:

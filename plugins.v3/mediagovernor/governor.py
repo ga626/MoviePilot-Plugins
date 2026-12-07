@@ -36,6 +36,7 @@ DISC_DIRECTORIES = {"bdmv", "video_ts"}
 AI_TIMEOUT_SECONDS = 45
 MOVIEPILOT_TIMEOUT_SECONDS = 30
 SEARCH_TIMEOUT_SECONDS = 20
+DISC_PROBE_READ_SECONDS = 4
 MAX_READ_WORKERS = 8
 MAX_RELATION_PAIRS = 64
 MAX_RELATION_CHECKS_PER_OBJECT = 512
@@ -1513,6 +1514,7 @@ class GovernorService:
         self._audit_metrics = None
         self._read_inflight = 0
         self._repair_lock = threading.Lock()
+        self._disc_probe_lock = threading.Lock()
         self._preview_threads: dict[str, threading.Thread] = {}
         self.ledger.execute("UPDATE observations SET complete=0 WHERE kind='recheck_queue'")
         for row in self.ledger.query("SELECT object_id,payload_json FROM observations WHERE kind='preview_request' AND complete=0"):
@@ -1590,7 +1592,9 @@ class GovernorService:
         if thread and thread.is_alive():
             thread.join(timeout=5)
         with self._read_lock:
-            return not bool(thread and thread.is_alive()) and self._read_inflight == 0 and not self._repair_lock.locked() and not any(value.is_alive() for value in self._preview_threads.values())
+            return (not bool(thread and thread.is_alive()) and self._read_inflight == 0
+                    and not self._repair_lock.locked() and not self._disc_probe_lock.locked()
+                    and not any(value.is_alive() for value in self._preview_threads.values()))
 
     def _cancelled(self, job_id: str) -> bool:
         row = self.ledger.one("SELECT cancel_requested FROM jobs WHERE id=?", (job_id,))
@@ -3505,6 +3509,168 @@ class GovernorService:
             "file_groups": [{"hint": hint, "refs": refs, "count": len(refs)} for hint, refs in file_groups.items()],
             "files": [{"ref": stable_id(row.get("storage") or "local", normal_path(row.get("path"))), "name": item_name(row)} for row in json.loads(obj["source_json"]).get("entries") or []],
         }
+
+    def _disc_probe_snapshot(self, object_id: str) -> tuple:
+        """Only the chosen object's saved inputs; no parsing, inventory or live preview."""
+        job = self.ledger.current_job() or {}
+        obj = self.ledger.one("SELECT * FROM objects WHERE id=?", (object_id,)) or {}
+        identity = self.ledger.one("SELECT * FROM identities WHERE object_id=?", (object_id,)) or {}
+        rows = {row["kind"]: row for row in self.ledger.query(
+            "SELECT * FROM observations WHERE object_id=? AND kind IN ('checked_job','preview','relations','adjudication_v1')",
+            (object_id,))}
+        return job, obj, identity, rows
+
+    def _disc_probe_pair(self, capture: tuple) -> tuple[str, str, dict[str, Any], dict[str, Any]]:
+        job, row, selected, observations = capture
+        read = lambda kind: json.loads(observations.get(kind, {}).get("payload_json") or "{}")
+        checked, saved = read("checked_job"), read("adjudication_v1")
+        if (not row or row["status"] == "REMOVED" or row["dirty"] or job.get("status") != "completed"
+                or not observations.get("checked_job", {}).get("complete")
+                or observations["checked_job"].get("fingerprint") != row["fingerprint"]
+                or checked.get("job_id") != job.get("id") or saved.get("job_id") != job.get("id")
+                or saved.get("basis") != row["fingerprint"] or saved.get("schema_version") != REVISION):
+            return "unknown", "snapshot_unavailable", {}, {}
+        obj = json.loads(row["source_json"])
+        preview, relations = read("preview"), read("relations")
+        identity = json.loads(selected.get("identity_json") or "{}")
+        key = identity_key(identity)
+        if ("disc_title" not in obj or not obj.get("complete") or obj.get("fingerprint") != row["fingerprint"]
+                or relations.get("disc_status") != "checked"
+                or relations.get("stale") or relations.get("source_fp") != row["fingerprint"]
+                or not relations.get("coverage", {}).get("candidate_discovery_complete")
+                or selected.get("state") not in {"confirmed", "verified"} or not key
+                or selected.get("fingerprint") != row["fingerprint"] or relations.get("identity_key") != key
+                or (saved.get("identity") or {}).get("selected_key") != key
+                or not observations.get("preview", {}).get("complete") or preview.get("disc_readonly") is not True
+                or not preview_cache_usable(preview, stable_id(PREVIEW_REVISION, self._host_contract(), row["fingerprint"], key))):
+            return "unknown", "disc_preview_unavailable", {}, {}
+
+        item, = self._preview_items(preview)
+        markers = [entry for entry in obj["entries"]
+                   if entry.get("type") == "dir" and item_name(entry).casefold() in DISC_DIRECTORIES]
+        pairs = relations.get("pairs") or []
+        if len(markers) != 1 or not 0 < len(pairs) <= MAX_RELATION_CHECKS_PER_OBJECT:
+            return "unknown", "leaf_unavailable", {}, {}
+        marker = markers[0]
+        source_root = source_parent(marker)
+        target_root = normal_path(item.get("target"))
+        if any((value or "local") != "local" for value in (marker.get("storage"), item.get("source_storage"), item.get("target_storage"))):
+            return "unknown", "storage_unsupported", {}, {}
+
+        def usable_path(path: str) -> bool:
+            return (bool(re.match(r"^(?:[A-Za-z]:/|/[^/])", path))
+                    and not any(part in {"", ".", ".."} for part in path.lstrip("/").split("/"))
+                    and not any(ord(char) < 32 for char in path))
+
+        if (source_root != normal_path(item.get("source")) or not under(source_root, obj["root"].get("path"))
+                or not usable_path(source_root) or not usable_path(target_root)
+                or under(source_root, target_root) or under(target_root, source_root)):
+            return "mismatch", "saved_root_mismatch", {}, {}
+        # Prefer a main media leaf to a small index file. Do not hunt through
+        # the live disc for a leaf that happens to give a positive result.
+        def leaf_order(entry):
+            source = entry.get("source") or {}
+            path = normal_path(source.get("path"))
+            return not (is_media_file(source) or Path(path).suffix.casefold() == ".vob"), path
+
+        pair = min(pairs, key=leaf_order)
+        source, target = pair.get("source") or {}, pair.get("target") or {}
+        src, dst = normal_path(source.get("path")), normal_path(target.get("path"))
+        if ("expected" not in pair.get("roles", []) or not usable_path(src) or not usable_path(dst)
+                or not src.startswith(normal_path(marker["path"]) + "/")
+                or dst != target_root + src[len(source_root):]
+                or pair.get("id") != stable_id("local", source["path"], "local", target["path"])
+                or any(ref.get("storage") != "local" or ref.get("type") != "file" for ref in (source, target))):
+            return "mismatch", "saved_leaf_mismatch", {}, {}
+        return "matched", "saved_official_relative_path", source, target
+
+    def disc_probe(self, object_id: str) -> dict[str, Any]:
+        """Read one saved pair. No scan, preview, reclassification or write."""
+        if not re.fullmatch(r"[0-9a-f]{24}", object_id):
+            raise ValueError("条目标识无效")
+        receipt: dict[str, Any] = {
+            "scope": "single_saved_disc_leaf", "preview_basis": "saved_not_revalidated",
+            "path_match": {"status": "unknown"},
+            "target": {"presence": "unknown", "actual_type": None},
+            "relation": {"status": "unknown", "method": None, "independent_hardlink": "unknown"},
+            "timing_ms": {}, "strict_read_attempts": 0, "repair_allowed": False,
+        }
+        if not self._disc_probe_lock.acquire(blocking=False):
+            receipt["path_match"]["reason"] = "busy"
+            return receipt
+        try:
+            with self._lock:
+                capture = self._disc_probe_snapshot(object_id)
+                if (not self.read_only or self._repair_lock.locked()
+                        or capture[0].get("status") == "running"
+                        or (self._thread and self._thread.is_alive())):
+                    receipt["path_match"]["reason"] = "read_only_or_idle_required"
+                    return receipt
+                status, reason, source, target = self._disc_probe_pair(capture)
+            receipt["path_match"] = {"status": status, "reason": reason}
+            if status != "matched":
+                return receipt
+            receipt["leaf_ref"] = stable_id("local", normal_path(source["path"]))
+
+            def read(stage: str, ref: dict[str, Any]):
+                started = time.monotonic()
+                receipt["strict_read_attempts"] += 1
+                try:
+                    value = self._readonly_call(None, f"原盘单项-{stage}", self.adapter.get_item, "local",
+                                                ref["path"], timeout=DISC_PROBE_READ_SECONDS)
+                    if value is not None and (not isinstance(value, dict) or value.get("storage") != "local"
+                            or normal_path(value.get("path")) != normal_path(ref["path"])
+                            or value.get("type") not in {"file", "dir"}):
+                        return None, "invalid_receipt"
+                    return value, None
+                except TimeoutError:
+                    return None, "timeout_or_read_slots_busy"
+                except Exception:
+                    return None, "read_unconfirmed"
+                finally:
+                    receipt["timing_ms"][stage] = round((time.monotonic() - started) * 1000)
+
+            actual, error = read("target", target)
+            if actual is None:
+                if error:
+                    receipt["target"]["reason"] = error
+                else:
+                    try:
+                        exact = self._exact_absence_supported("local")
+                    except Exception:
+                        exact = False
+                    if exact:
+                        receipt["target"].update(presence="confirmed_absent", reason="strict_local_null")
+                    else:
+                        receipt["target"]["reason"] = "null_not_authoritative"
+            else:
+                receipt["target"].update(presence="present", actual_type=actual["type"])
+                if actual["type"] == "file":
+                    origin, error = read("source", source)
+                    key_for = getattr(self.adapter, "physical_key", None)
+                    if not origin or origin["type"] != "file":
+                        receipt["relation"]["reason"] = error or "source_not_observed_as_file"
+                    else:
+                        try:
+                            a, b = (key_for(origin), key_for(actual)) if callable(key_for) else (None, None)
+                        except Exception:
+                            a = b = None
+                        if a and b:
+                            receipt["relation"].update(status="same" if a == b else "different",
+                                                       method="local_fileitem_id")
+                        else:
+                            receipt["relation"]["reason"] = "no_comparable_local_keys"
+                else:
+                    receipt["relation"]["reason"] = "target_not_a_file"
+            with self._lock:
+                if not self.read_only or self._repair_lock.locked() or self._disc_probe_snapshot(object_id) != capture:
+                    receipt["path_match"] = {"status": "unknown", "reason": "snapshot_changed"}
+                    receipt["target"] = {"presence": "unknown", "actual_type": None}
+                    receipt["relation"] = {"status": "unknown", "method": None, "independent_hardlink": "unknown"}
+                    receipt.pop("leaf_ref", None)
+            return receipt
+        finally:
+            self._disc_probe_lock.release()
 
     def search_candidates(self, object_id: str, query: str) -> dict[str, Any]:
         detail = self.detail(object_id)
