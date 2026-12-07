@@ -1,7 +1,7 @@
 <script setup>
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { unwrapMoviePilotResponse } from '../lib/moviepilot-response.js'
-import { layerLabel, mappingCounts } from '../lib/adjudication-view.js'
+import { layerLabel, mappingCounts, discProbeFacts } from '../lib/adjudication-view.js'
 import { auditReadRows, formatAuditSeconds } from '../lib/audit-metrics.js'
 
 const props = defineProps({ api: { type: Object, default: () => ({}) } })
@@ -10,6 +10,8 @@ const busy = ref(false)
 const message = ref('')
 const resultSyncError = ref(false)
 const selected = ref(null)
+const discReceipt = ref(null)
+const discProbing = ref(false)
 const repairPlan = ref(null)
 const confirmingRepair = ref(false)
 const identityQuery = ref('')
@@ -168,6 +170,7 @@ async function cancel () {
 
 async function openItem (item) {
   const revision = ++detailRevision
+  discReceipt.value = null
   busy.value = true
   message.value = ''
   repairPlan.value = null
@@ -190,6 +193,25 @@ async function openItem (item) {
     failure(error, '没有读到这部作品的证据')
   } finally {
     busy.value = false
+  }
+}
+
+async function probeDisc () {
+  if (!selected.value?.preview?.disc_readonly || discProbing.value || running.value || !readOnly.value) return
+  const revision = detailRevision
+  const objectId = selected.value.id
+  discProbing.value = true
+  discReceipt.value = null
+  message.value = ''
+  try {
+    const receipt = await post(`plugin/MediaGovernor/objects/${encodeURIComponent(objectId)}/disc-probe`, {})
+    if (revision !== detailRevision || selected.value?.id !== objectId) return
+    if (receipt?.scope !== 'single_saved_disc_leaf') throw new Error('没有收到单项诊断回执')
+    discReceipt.value = receipt
+  } catch (error) {
+    if (revision === detailRevision && selected.value?.id === objectId) message.value = '原盘单项诊断未完成，未改变已有结论。'
+  } finally {
+    discProbing.value = false
   }
 }
 
@@ -305,6 +327,7 @@ async function executeRepair () {
 
 function closeDetail () {
   detailRevision++
+  discReceipt.value = null
   selected.value = null
   repairPlan.value = null
   confirmingRepair.value = false
@@ -322,7 +345,7 @@ onBeforeUnmount(() => { window.clearInterval(timer); refreshRevision++; detailRe
   <main class="governor-shell">
     <section class="hero">
       <div>
-        <p class="eyebrow">MediaGovernor 5.1.14 · 只读候选</p>
+        <p class="eyebrow">MediaGovernor 5.1.15 · 只读候选</p>
         <p v-if="readOnly" class="notice">只读模式：可以检查、确认身份和查看预览，不会执行媒体修复。</p>
         <h1>检查现在，找到真实问题</h1>
         <p class="lead">逐作品比较原文件、当前硬链接和 MoviePilot 应有结果。已经完成的结果会立即保存，关掉页面也不会中断。</p>
@@ -444,6 +467,17 @@ onBeforeUnmount(() => { window.clearInterval(timer); refreshRevision++; detailRe
         </div>
 
         <p v-if="selected.relations?.stale" class="warning">关系记录需要重新核验，本轮尚不能据此确认文件关联。</p>
+        <section v-if="selected.preview?.disc_readonly && selected.relations?.disc_status === 'checked'" aria-label="原盘单项诊断">
+          <h3>原盘单项诊断</h3>
+          <p class="notice">按上次保存的预览，核对一个文件。不会重扫、重新预览或修复整盘。</p>
+          <button class="secondary" :disabled="discProbing || busy || running || !readOnly" @click="probeDisc">{{ discProbing ? '正在核对…' : '核对一个原盘文件' }}</button>
+          <div v-if="discReceipt" role="status">
+            <div class="facts">
+              <div v-for="fact in discProbeFacts(discReceipt)" :key="fact.label"><span>{{ fact.label }}</span><b>{{ fact.value }}</b></div>
+            </div>
+            <p class="notice">查询次数 {{ discReceipt.strict_read_attempts }}；目标读取 {{ discReceipt.timing_ms?.target ?? '—' }} ms，源读取 {{ discReceipt.timing_ms?.source ?? '—' }} ms。仅代表单个文件和保存的预览，不证明独立硬链接。</p>
+          </div>
+        </section>
         <section v-if="selected.adjudication?.schema_version" aria-label="独立证据状态">
           <h3>各层事实分别保留</h3>
           <p class="notice">身份：{{ layerLabel(selected.adjudication.identity?.decision) }}；季集：{{ layerLabel(selected.adjudication.mapping?.status) }}；物理关系：{{ layerLabel(selected.adjudication.physical?.status) }}；当前策略：{{ layerLabel(selected.adjudication.policy?.status) }}。</p>
