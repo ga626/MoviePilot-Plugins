@@ -1,6 +1,7 @@
 <script setup>
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import ReviewInbox from './ReviewInbox.vue'
+import { shortReason } from '../lib/review-inbox.js'
 import { unwrapMoviePilotResponse } from '../lib/moviepilot-response.js'
 import { layerLabel, mappingCounts, discProbeFacts } from '../lib/adjudication-view.js'
 import { auditReadRows, formatAuditSeconds } from '../lib/audit-metrics.js'
@@ -8,6 +9,7 @@ import { auditReadRows, formatAuditSeconds } from '../lib/audit-metrics.js'
 const props = defineProps({ api: { type: Object, default: () => ({}) } })
 const snapshot = ref({ status: { job: { status: 'idle', phase: 'IDLE', total: 0, done: 0, current: '尚未检查', error: '' }, counts: {}, objects: 0 }, problems: [], confirmations: [], errors: [] })
 const busy = ref(false)
+const showRecord = ref(false)
 const message = ref('')
 const resultSyncError = ref(false)
 const selected = ref(null)
@@ -165,7 +167,7 @@ async function cancel () {
   }
 }
 
-async function openItem (item) {
+async function openItem (item, group) {
   const revision = ++detailRevision
   discReceipt.value = null
   busy.value = true
@@ -179,7 +181,8 @@ async function openItem (item) {
     picked.value = null
     showAllCandidates.value = false
     mapLimit.value = 6
-    selected.value.finding = item
+    selected.value.finding = group === 'history' ? { ...item, current_job: false } : item
+    selected.value.reviewGroup = group
     identityQuery.value = selected.value.digest?.container_hint || ''
     selectedFileRefs.value = []
     choosingIdentity.value = false
@@ -256,13 +259,14 @@ async function searchCandidates () {
   busy.value = true
   repairPlan.value = null
   try {
-    const finding = selected.value.finding
+    const { finding, reviewGroup } = selected.value
     const result = await post('plugin/MediaGovernor/identity/search', { object_id: objectId, query: identityQuery.value })
     if (revision !== detailRevision || selected.value?.id !== objectId) return
     selected.value = result
     picked.value = null
     showAllCandidates.value = false
     selected.value.finding = finding
+    selected.value.reviewGroup = reviewGroup
     choosingIdentity.value = true
     message.value = '数据库只提供候选，请核对年份和类型后选择。'
   } catch (error) {
@@ -349,11 +353,12 @@ onBeforeUnmount(() => { window.clearInterval(timer); refreshRevision++; detailRe
     <section class="hero">
       <div>
         <h1>作品审核台</h1>
-        <p class="lead small">MediaGovernor 5.1.16 · {{ readOnly ? '只读模式' : '已允许修复预览与确认' }}</p>
+        <p class="lead small">MediaGovernor 5.1.17 · {{ readOnly ? '只读模式' : '已允许修复预览与确认' }}</p>
       </div>
       <div class="actions">
         <button v-if="running" class="secondary" :disabled="stopping" @click="cancel">{{ stopping ? '正在停止…' : '停止检查' }}</button>
         <button class="primary" :disabled="busy || running || awaitingResults" @click="start('incremental')">检查现在</button>
+        <button type="button" class="secondary" :aria-expanded="showRecord" aria-controls="mg-check-record" @click="showRecord = !showRecord">{{ showRecord ? '返回作品' : '检查记录' }}</button>
         <details class="advanced">
           <summary>高级操作</summary>
           <button class="secondary" :disabled="busy || running || awaitingResults" @click="start('full')">重建全部基线</button>
@@ -368,13 +373,18 @@ onBeforeUnmount(() => { window.clearInterval(timer); refreshRevision++; detailRe
           <b>{{ statusTitle }}</b>
           <span v-if="running && !awaitingResults">{{ job.current }}</span>
         </div>
-        <strong>{{ job.done || 0 }}/{{ job.total || 0 }}</strong>
+        <strong v-if="running && job.total">{{ job.done || 0 }}/{{ job.total }}</strong>
       </div>
       <div v-if="running" class="bar"><i :style="{ width: `${progress}%` }" /></div>
-      <p v-if="job.error" class="warning">{{ job.error }}</p>
+      <p v-if="job.error && !showRecord" class="warning">检查遇到了问题，原因见检查记录。</p>
       <p v-if="message" class="notice">{{ message }}</p>
       <p v-if="awaitingResults" class="notice">{{ resultSyncError ? '最终结果暂未读到，将自动重试。' : '后台任务已结束，正在读取本轮最终结果。' }}下方卡片尚未同步，不作为本轮结论。</p>
-      <details><summary>检查范围与运行记录</summary>
+    </section>
+
+    <section v-show="showRecord" id="mg-check-record" class="status-card" aria-label="检查记录">
+      <h2>检查记录</h2>
+      <p v-if="job.error" class="warning">{{ job.error }}</p>
+      <p v-if="job.status === 'idle' && !receiptMetrics">还没有本轮检查记录。</p>
       <p v-if="snapshot.coverage?.note" class="notice">核查范围：{{ snapshot.coverage.note }}</p>
       <p v-if="pendingObjects" class="notice">本轮还有 {{ pendingObjects }} 个作品未处理，不能把它们算成正常。</p>
       <p v-if="job.status !== 'idle' && status.discovery_complete === false" class="notice">尚未完成目录发现，未处理作品总数仍未知。</p>
@@ -400,16 +410,15 @@ onBeforeUnmount(() => { window.clearInterval(timer); refreshRevision++; detailRe
         </p>
         <p v-if="readRows.length" class="notice">并发调用的累计时间可以重叠，不能相加当成本轮耗时；返回数包含异常返回，超时与最终返回也可重叠。</p>
       </details>
-      </details>
     </section>
 
-    <ReviewInbox :snapshot="snapshot" @open="openItem" />
+    <ReviewInbox v-show="!showRecord" :snapshot="snapshot" @open="openItem" />
 
     <div v-if="selected" class="backdrop" @click.self="closeDetail">
       <section class="modal" role="dialog" aria-modal="true" :aria-label="selected.title">
         <button class="close" aria-label="关闭" @click="closeDetail">×</button>
         <h2>{{ selected.identity?.title || selected.title }}</h2>
-        <p v-for="fact in selected.finding?.findings || [selected.finding]" :key="fact?.id || fact?.reason" class="lead small">{{ fact?.reason }}</p>
+        <p v-if="selected.finding" class="lead">{{ shortReason(selected.finding, selected.reviewGroup) }}</p>
         <p v-if="message" class="warning" role="alert">{{ message }}</p>
         <p v-if="selected.repair_result?.status" class="notice">最近修复回读：{{ ({ running: '执行中，尚未完成', partial_or_failed: '部分执行或失败；旧许可已失效，请重新检查和预览', verification_pending: '等待回读，不能算成功', verification_read_error: '回读失败，不能算成功', verification_failed: '回读未通过，请重新检查', verified: '新入口与清理范围已回读通过' })[selected.repair_result.status] || '尚未完成' }}。已处理 {{ selected.repair_result.completed_sources?.length || 0 }} 个源文件。</p>
 
@@ -442,7 +451,8 @@ onBeforeUnmount(() => { window.clearInterval(timer); refreshRevision++; detailRe
             <p class="notice">查询次数 {{ discReceipt.strict_read_attempts }}；目标读取 {{ discReceipt.timing_ms?.target ?? '—' }} ms，源读取 {{ discReceipt.timing_ms?.source ?? '—' }} ms。仅代表单个文件和保存的预览，不证明独立硬链接。</p>
           </div>
         </section>
-        <details class="evidence"><summary>查看详细依据与原始名称</summary><p>{{ selected.title }} · {{ provenanceLabel }}</p>
+        <details class="evidence"><summary>查看判断依据和原文件名</summary><p>{{ selected.title }} · {{ provenanceLabel }}</p>
+        <p v-for="fact in selected.finding?.findings || [selected.finding]" :key="fact?.id || fact?.reason" class="notice">{{ fact?.reason }}</p>
         <section v-if="selected.adjudication?.schema_version" aria-label="独立证据状态">
           <h3>各层事实分别保留</h3>
           <p class="notice">身份：{{ layerLabel(selected.adjudication.identity?.decision) }}；季集：{{ layerLabel(selected.adjudication.mapping?.status) }}；物理关系：{{ layerLabel(selected.adjudication.physical?.status) }}；当前策略：{{ layerLabel(selected.adjudication.policy?.status) }}。</p>
@@ -548,6 +558,6 @@ onBeforeUnmount(() => { window.clearInterval(timer); refreshRevision++; detailRe
 .trail{display:flex;gap:1rem;align-items:center;flex-wrap:wrap}.trail div{display:grid;gap:.2rem;color:var(--muted)}.trail svg{width:2rem;stroke:var(--primary);fill:none;stroke-width:2}.map-table{width:100%;border-collapse:collapse;text-align:start}.map-table th,.map-table td{padding:.45rem;text-align:start;border-bottom:1px solid var(--line)}.candidate-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,180px),1fr));gap:.6rem}.candidate[aria-pressed=true]::after{content:'已选';color:var(--primary);font-weight:700}summary:focus-visible,button:focus-visible{outline:2px solid var(--primary);outline-offset:1px}.governor-shell .bar i{transition:none}
 .evidence{margin:1rem 0}.evidence summary,summary{cursor:pointer}.leaf-strip{display:flex;flex-wrap:wrap;gap:1.2rem;padding:.8rem 0}.leaf-strip dt{color:var(--muted);font-size:.85rem}.leaf-strip dd{margin:0;font-size:1.4rem;font-variant-numeric:tabular-nums}.candidate[aria-pressed=true]{border-color:var(--primary);background:var(--primary-soft)}
 .choice-area input[type=search]{max-width:100%;padding:8px;margin:8px;border:1px solid var(--line);border-radius:8px;color:var(--ink);background:var(--paper)}.choice-area fieldset{border:1px solid var(--line);margin-top:12px}.choice-area fieldset label{display:block;overflow-wrap:anywhere;margin:6px 0}
-.governor-shell{--ink:rgb(var(--v-theme-on-surface,242,245,250));--muted:rgba(var(--v-theme-on-surface,242,245,250),.68);--line:rgba(var(--v-theme-on-surface,242,245,250),.13);--paper:rgba(var(--v-theme-surface-variant,var(--v-theme-surface,31,27,46)),.54);--surface:rgba(var(--v-theme-surface,31,27,46),.88);--primary:rgb(var(--v-theme-primary,179,157,219));--primary-soft:rgba(var(--v-theme-primary,179,157,219),.15);--amber:rgb(var(--v-theme-warning,255,183,77));--red:rgb(var(--v-theme-error,239,83,80));color:var(--ink);display:grid;gap:16px;padding:20px;max-width:1180px;margin:auto}.governor-shell h1,.governor-shell h2,.governor-shell h3,.governor-shell b,.governor-shell strong{color:var(--ink)}.hero,.status-card,.panel{background:var(--surface);border:1px solid var(--line);border-radius:18px;box-shadow:0 14px 40px rgba(0,0,0,.18);backdrop-filter:blur(16px)}.hero{display:flex;justify-content:space-between;gap:24px;align-items:flex-start;padding:26px;background:linear-gradient(135deg,var(--primary-soft),rgba(var(--v-theme-surface,31,27,46),.94) 56%,rgba(var(--v-theme-background,18,15,28),.9))}.eyebrow{margin:0 0 7px;color:var(--primary);font-size:12px;font-weight:800;letter-spacing:.12em;text-transform:uppercase}.hero h1,.modal h2{margin:0;font-size:30px;line-height:1.15}.lead{max-width:720px;color:var(--muted);line-height:1.65}.lead.small{font-size:14px}.actions{display:flex;align-items:flex-start;gap:9px;flex-wrap:wrap;justify-content:flex-end}button{font:inherit}.primary,.secondary,.danger{border-radius:11px;padding:10px 15px;font-weight:700;cursor:pointer}.primary{border:0;color:rgb(var(--v-theme-on-primary,255,255,255));background:var(--primary)}.secondary{border:1px solid var(--line);background:var(--paper);color:var(--ink)}.danger{border:0;color:white;background:var(--red)}button:disabled{opacity:.48;cursor:not-allowed}.advanced{position:relative}.advanced summary{cursor:pointer;color:var(--muted);padding:10px}.advanced[open]{min-width:210px}.advanced p{font-size:12px;color:var(--muted);max-width:220px}.status-card{padding:17px 20px}.status-line{display:flex;justify-content:space-between;align-items:center}.status-line div{display:grid;gap:3px}.status-line span{color:var(--muted);font-size:13px}.bar{height:6px;background:rgba(var(--v-theme-on-surface,242,245,250),.09);border-radius:99px;margin-top:12px;overflow:hidden}.bar i{display:block;height:100%;background:var(--primary);transition:width .25s}.notice,.warning{font-size:13px;line-height:1.55}.notice{color:var(--primary)}.warning{color:var(--amber)}.summary-grid{display:grid;grid-template-columns:repeat(4,1fr);gap:12px}.summary-grid article{display:grid;gap:4px;padding:17px 19px;background:var(--paper);border:1px solid var(--line);border-radius:14px}.summary-grid strong{font-size:27px}.summary-grid span{font-size:12px;color:var(--muted)}.panel{overflow:hidden}.panel header{display:flex;justify-content:space-between;align-items:center;padding:20px 22px 14px}.panel h2{margin:0;font-size:19px}.panel header>span{color:var(--muted);font-size:13px}.result-row{width:100%;display:flex;justify-content:space-between;gap:18px;text-align:left;padding:15px 22px;border:0;border-top:1px solid var(--line);background:transparent;color:var(--ink);cursor:pointer}.result-row:hover{background:var(--primary-soft)}.result-row span{display:grid;gap:5px}.result-row small{color:var(--muted);line-height:1.45}.result-row i{font-style:normal;color:var(--primary);white-space:nowrap}.review-panel{border-color:rgba(var(--v-theme-warning,255,183,77),.3)}.error-panel{border-color:rgba(var(--v-theme-error,239,83,80),.3)}.empty{padding:4px 22px 22px;color:var(--muted)}.backdrop{position:fixed;inset:0;background:rgba(5,4,9,.74);display:grid;place-items:center;padding:20px;z-index:50}.modal{position:relative;width:min(920px,96vw);max-height:90vh;overflow:auto;background:rgb(var(--v-theme-surface,31,27,46));color:var(--ink);border:1px solid var(--line);border-radius:20px;padding:28px;box-shadow:0 24px 80px #0008}.close{position:absolute;right:18px;top:14px;border:0;background:transparent;color:var(--ink);font-size:28px;cursor:pointer}.facts{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin:20px 0}.facts div{display:grid;gap:5px;padding:12px;background:var(--paper);border-radius:10px}.facts span{font-size:12px;color:var(--muted)}.choice-area{border-top:1px solid var(--line);padding-top:18px}.candidate{width:100%;display:grid;gap:5px;text-align:left;border:1px solid var(--line);background:var(--paper);color:var(--ink);border-radius:11px;padding:12px;margin:8px 0;cursor:pointer}.candidate:hover{border-color:var(--primary)}.candidate span{font-size:12px;color:var(--muted)}.preview{margin-top:22px;padding-top:18px;border-top:1px solid var(--line)}.compare-head,.compare-row{display:grid;grid-template-columns:1fr 1fr 1fr;gap:9px;padding:10px;border-bottom:1px solid var(--line)}.compare-head{background:var(--paper);font-size:12px}.compare-row span{overflow-wrap:anywhere;font-size:12px}.final-confirm{display:flex;align-items:center;justify-content:flex-end;gap:10px;margin-top:12px}@media(max-width:760px){.governor-shell{padding:12px}.hero{display:grid}.actions{justify-content:flex-start}.summary-grid{grid-template-columns:1fr 1fr}.facts{grid-template-columns:1fr}.compare-head{display:none}.compare-row{grid-template-columns:1fr}.result-row{display:grid}.modal{padding:22px 16px}}
+.governor-shell{--ink:rgb(var(--v-theme-on-surface,242,245,250));--muted:rgba(var(--v-theme-on-surface,242,245,250),.68);--line:rgba(var(--v-theme-on-surface,242,245,250),.13);--paper:rgba(var(--v-theme-surface-variant,var(--v-theme-surface,31,27,46)),.54);--surface:rgba(var(--v-theme-surface,31,27,46),.88);--primary:rgb(var(--v-theme-primary,179,157,219));--primary-soft:rgba(var(--v-theme-primary,179,157,219),.15);--amber:rgb(var(--v-theme-warning,255,183,77));--red:rgb(var(--v-theme-error,239,83,80));color:var(--ink);display:grid;gap:16px;padding:20px;max-width:1180px;margin:auto}.governor-shell h1,.governor-shell h2,.governor-shell h3,.governor-shell b,.governor-shell strong{color:var(--ink)}.hero,.status-card,.panel{background:var(--surface);border:1px solid var(--line);border-radius:18px;box-shadow:0 14px 40px rgba(0,0,0,.18);backdrop-filter:blur(16px)}.hero{display:flex;justify-content:space-between;gap:24px;align-items:flex-start;padding:26px;background:linear-gradient(135deg,var(--primary-soft),rgba(var(--v-theme-surface,31,27,46),.94) 56%,rgba(var(--v-theme-background,18,15,28),.9))}.eyebrow{margin:0 0 7px;color:var(--primary);font-size:12px;font-weight:800;letter-spacing:.12em;text-transform:uppercase}.hero h1,.modal h2{margin:0;font-size:30px;line-height:1.15}.lead{max-width:720px;color:var(--muted);line-height:1.65}.lead.small{font-size:14px}.actions{display:flex;align-items:flex-start;gap:9px;flex-wrap:wrap;justify-content:flex-end}button{font:inherit}.primary,.secondary,.danger{border-radius:11px;padding:10px 15px;font-weight:700;cursor:pointer}.primary{border:0;color:rgb(var(--v-theme-on-primary,255,255,255));background:var(--primary)}.secondary{border:1px solid var(--line);background:var(--paper);color:var(--ink)}.danger{border:0;color:white;background:var(--red)}button:disabled{opacity:.48;cursor:not-allowed}.advanced{position:relative}.advanced summary{cursor:pointer;color:var(--muted);padding:10px}.advanced[open]{min-width:210px}.advanced p{font-size:12px;color:var(--muted);max-width:220px}.status-card{padding:17px 20px}.status-line{display:flex;justify-content:space-between;align-items:center}.status-line div{display:grid;gap:3px}.status-line span{color:var(--muted);font-size:13px}.bar{height:6px;background:rgba(var(--v-theme-on-surface,242,245,250),.09);border-radius:99px;margin-top:12px;overflow:hidden}.bar i{display:block;height:100%;background:var(--primary);transition:width .25s}.notice,.warning{font-size:1rem;line-height:1.55}.notice{color:var(--ink)}.warning{color:var(--amber)}.summary-grid{display:grid;grid-template-columns:repeat(4,1fr);gap:12px}.summary-grid article{display:grid;gap:4px;padding:17px 19px;background:var(--paper);border:1px solid var(--line);border-radius:14px}.summary-grid strong{font-size:27px}.summary-grid span{font-size:12px;color:var(--muted)}.panel{overflow:hidden}.panel header{display:flex;justify-content:space-between;align-items:center;padding:20px 22px 14px}.panel h2{margin:0;font-size:19px}.panel header>span{color:var(--muted);font-size:13px}.result-row{width:100%;display:flex;justify-content:space-between;gap:18px;text-align:left;padding:15px 22px;border:0;border-top:1px solid var(--line);background:transparent;color:var(--ink);cursor:pointer}.result-row:hover{background:var(--primary-soft)}.result-row span{display:grid;gap:5px}.result-row small{color:var(--muted);line-height:1.45}.result-row i{font-style:normal;color:var(--primary);white-space:nowrap}.review-panel{border-color:rgba(var(--v-theme-warning,255,183,77),.3)}.error-panel{border-color:rgba(var(--v-theme-error,239,83,80),.3)}.empty{padding:4px 22px 22px;color:var(--muted)}.backdrop{position:fixed;inset:0;background:rgba(5,4,9,.74);display:grid;place-items:center;padding:20px;z-index:50}.modal{position:relative;width:min(920px,96vw);max-height:90vh;overflow:auto;background:rgb(var(--v-theme-surface,31,27,46));color:var(--ink);border:1px solid var(--line);border-radius:20px;padding:28px;box-shadow:0 24px 80px #0008}.close{position:absolute;right:18px;top:14px;border:0;background:transparent;color:var(--ink);font-size:28px;cursor:pointer}.facts{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin:20px 0}.facts div{display:grid;gap:5px;padding:12px;background:var(--paper);border-radius:10px}.facts span{font-size:12px;color:var(--muted)}.choice-area{border-top:1px solid var(--line);padding-top:18px}.candidate{width:100%;display:grid;gap:5px;text-align:left;border:1px solid var(--line);background:var(--paper);color:var(--ink);border-radius:11px;padding:12px;margin:8px 0;cursor:pointer}.candidate:hover{border-color:var(--primary)}.candidate span{font-size:12px;color:var(--muted)}.preview{margin-top:22px;padding-top:18px;border-top:1px solid var(--line)}.compare-head,.compare-row{display:grid;grid-template-columns:1fr 1fr 1fr;gap:9px;padding:10px;border-bottom:1px solid var(--line)}.compare-head{background:var(--paper);font-size:12px}.compare-row span{overflow-wrap:anywhere;font-size:12px}.final-confirm{display:flex;align-items:center;justify-content:flex-end;gap:10px;margin-top:12px}@media(max-width:760px){.governor-shell{padding:12px}.hero{display:grid}.actions{justify-content:flex-start}.summary-grid{grid-template-columns:1fr 1fr}.facts{grid-template-columns:1fr}.compare-head{display:none}.compare-row{grid-template-columns:1fr}.result-row{display:grid}.modal{padding:22px 16px}}
 @media(prefers-reduced-motion:reduce){*{scroll-behavior:auto!important;transition:none!important}}
 </style>
