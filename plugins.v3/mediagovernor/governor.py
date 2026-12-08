@@ -2535,6 +2535,13 @@ class GovernorService:
                 "source_count": len(represented), "target_count": len(unique) - target_missing, "target_missing": target_missing,
                 "source_missing": source_missing}, "message": "；".join(messages[:3])}
 
+    def _disc_object_match(self, source, target):
+        key_for = getattr(self.adapter, "physical_key", None)
+        if not callable(key_for):
+            return "unknown"
+        a, b = key_for(source), key_for(target)
+        return ("same" if a == b else "different") if a and b else "unknown"
+
     def _disc_reconciliation(self, obj, identity, inventory, job_id):
         """One directory preview; exact relative leaves only, never a global video pairing."""
         receipt = {"pairs": [], "coverage": {"scope": "disc_required_leaves", "unsupported_source_count": 1,
@@ -2602,22 +2609,39 @@ class GovernorService:
             # Same relative path and positive file relation are required; a
             # target folder name, size match or preview success alone is not enough.
             pairs = []
+            counts = dict(same=0, different=0, missing=0, directory=0, unknown=0)
             for source in files:
                 self._check_cancelled(job_id)
                 if time.monotonic() >= deadline:
-                    return preview, {**receipt, "pairs": pairs, "disc_status": "scope_budget"}
+                    return preview, {**receipt, "pairs": pairs, "disc_status": "scope_budget", "leaf_counts": counts,
+                                     "coverage": {**receipt["coverage"], "disc_leaf_count": len(files), "pending_pairs": len(files)-len(pairs)}}
                 target_path = target + "/" + normal_path(source["path"])[len(root_path) + 1:]
                 target_item = {"storage": target_storage, "path": target_path, "type": "file"}
-                actual = self._readonly_call(job_id, "原盘目标叶子", self.adapter.get_item, target_storage, target_path)
-                if actual is None:
-                    relation = {"status": "missing" if self._exact_absence_supported(target_storage) else "unproven"}
-                elif actual.get("type") != "file":
-                    relation = {"status": "unproven", "present": True}
-                else:
-                    relation = self._readonly_call(job_id, "原盘文件关系", self.adapter.relationship, source, actual)
+                relation = {"status": "unproven"}
+                outcome = "unknown"
+                try:
+                    actual = self._readonly_call(job_id, "原盘目标叶子", self.adapter.get_item, target_storage, target_path, timeout=DISC_PROBE_READ_SECONDS)
+                    if actual is None and self._exact_absence_supported(target_storage):
+                        relation.update(status="missing", present=False)
+                        outcome = "missing"
+                    elif actual and actual.get("storage") == target_storage and normal_path(actual.get("path")) == normal_path(target_path):
+                        relation.update(present=True, actual_type=actual.get("type"))
+                        if actual.get("type") == "dir":
+                            outcome = "directory"
+                        elif actual.get("type") == "file" and storage == target_storage == "local":
+                            origin = self._readonly_call(job_id, "原盘源叶子", self.adapter.get_item, storage, source["path"], timeout=DISC_PROBE_READ_SECONDS)
+                            if origin and origin.get("type") == "file" and origin.get("storage") == storage and normal_path(origin.get("path")) == normal_path(source["path"]):
+                                outcome = self._disc_object_match(origin, actual)
+                                if outcome != "unknown":
+                                    relation.update(same_object=outcome == "same", different_object=outcome == "different", link_kind="unsupported", method="local_fileitem_id")
+                except AuditCancelled:
+                    raise
+                except Exception:
+                    relation["reason"] = "leaf_read_unconfirmed"
+                counts[outcome] += 1
                 pairs.append({**relation, "source": source, "target": target_item, "roles": ["expected"],
                               "id": stable_id(storage, source["path"], target_storage, target_path)})
-            receipt.update(pairs=pairs, disc_status="checked",
+            receipt.update(pairs=pairs, disc_status="checked", leaf_counts=counts,
                            coverage={"scope": "disc_required_leaves", "candidate_discovery_complete": True,
                                      "unsupported_source_count": 0, "pending_pairs": 0, "checked_pairs": len(pairs),
                                      "disc_leaf_count": len(files), "linked_source_count": sum(associated(pair) for pair in pairs)},
@@ -2839,7 +2863,11 @@ class GovernorService:
         if "disc_title" in obj:
             pairs = receipt.get("pairs", [])
             missing = sum(pair.get("status") == "missing" for pair in pairs)
-            unproven = sum(not associated(pair) and pair.get("status") != "missing" for pair in pairs)
+            occupied = sum(pair.get("present") is True and (pair.get("different_object") is True or pair.get("actual_type") == "dir") for pair in pairs)
+            unproven = len(pairs) - sum(associated(pair) for pair in pairs) - missing - occupied
+            if occupied:
+                findings.append({"kind": "target_occupied", "reason": f"原盘有 {occupied} 个预期位置是目录或不同文件对象；不能据此覆盖目标",
+                                 "evidence": {"count": occupied, "scope": "disc_required_leaves"}})
             if missing:
                 findings.append({"kind": "expected_target_missing", "reason": f"原盘预计目录缺少 {missing} 个源结构文件；未断言全库未整理",
                                  "evidence": {"count": missing, "scope": "disc_required_leaves"}})
@@ -3431,6 +3459,9 @@ class GovernorService:
         checked = {row["object_id"]: json.loads(row["payload_json"]).get("job_id") for row in self.ledger.query("SELECT object_id,payload_json FROM observations WHERE kind='checked_job'")}
         public = [{"id": row["id"], "object_id": row["object_id"], "title": row["label"], "kind": row["kind"], "reason": row["reason"],
                    "checked_at": row["updated_at"], "current_job": bool(job_id and checked.get(row["object_id"]) == job_id)} for row in rows]
+        for item, row in zip(public, rows):
+            if item["kind"] == "identity_confirmation":
+                item["audit_reason"] = json.loads(row["evidence_json"]).get("audit_reason")
         history = [row for row in public if not row["current_job"]]
         public = [row for row in public if row["current_job"]]
         problems = [row for row in public if row["kind"] in {"native_failure", "false_success", "target_occupied", "expected_target_missing"}]
@@ -3447,6 +3478,16 @@ class GovernorService:
                           if physical.get("link_type_unverified_pairs")
                           else "本轮归档位置已核对；不代表下载集数完整或全库无其他入口")
                 normal.append({"object_id": row["object_id"], "title": row["label"], "reason": reason, "current_job": True})
+        for item in public + normal:
+            verdict = snapshots.get(item["object_id"], {})
+            decision = verdict.get("identity") or {}
+            if verdict.get("job_id") == job_id and decision.get("decision") in {"verified", "confirmed"}:
+                for supported in decision.get("supported_candidates", []):
+                    if supported.get("key") == decision.get("selected_key"):
+                        ident = supported.get("identity") or {}
+                        if ident.get("title"):
+                            item["display_title"] = ident["title"] + (f" ({ident['year']})" if ident.get("year") else "")
+                        break
         status = self._status_snapshot()
         library = status["library"]
         note = ("复用上次全量候选索引，只重查有关入口；没检查本轮新出现的其他入口" if library.get("cached")
@@ -3647,16 +3688,15 @@ class GovernorService:
                 receipt["target"].update(presence="present", actual_type=actual["type"])
                 if actual["type"] == "file":
                     origin, error = read("source", source)
-                    key_for = getattr(self.adapter, "physical_key", None)
                     if not origin or origin["type"] != "file":
                         receipt["relation"]["reason"] = error or "source_not_observed_as_file"
                     else:
                         try:
-                            a, b = (key_for(origin), key_for(actual)) if callable(key_for) else (None, None)
+                            match = self._disc_object_match(origin, actual)
                         except Exception:
-                            a = b = None
-                        if a and b:
-                            receipt["relation"].update(status="same" if a == b else "different",
+                            match = "unknown"
+                        if match != "unknown":
+                            receipt["relation"].update(status=match,
                                                        method="local_fileitem_id")
                         else:
                             receipt["relation"]["reason"] = "no_comparable_local_keys"

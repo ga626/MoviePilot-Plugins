@@ -1,5 +1,17 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { inboxGroups } from './review-inbox.js'
+
+test('同一对象的多条原因按栏归并；预算、旧记录和查不清不算人工决定或正常', () => {
+  const row = {object_id:'a', kind:'identity_confirmation', audit_reason:'database_ambiguous'}
+  const groups = inboxGroups({confirmations:[row,{...row,kind:'mapping_confirmation'},{...row,kind:'relation_confirmation'},
+    {...row,object_id:'b',audit_reason:'database_budget_exhausted'},{...row,object_id:'c',audit_reason:null}],history:[{...row,object_id:'old'}]})
+  assert.deepEqual(groups.decision.map(x=>x.object_id), ['a'])
+  assert.equal(groups.decision[0].findings.length,2)
+  assert.deepEqual(groups.system.map(x=>x.object_id), ['a','b','c'])
+  assert.equal(groups.normal.length,0)
+  assert.equal(groups.history.length,1)
+})
 import { layerLabel, mappingCounts, discProbeFacts } from './adjudication-view.js'
 
 test('独立层状态不把支持、冲突或未知显示成整体正常', () => {
