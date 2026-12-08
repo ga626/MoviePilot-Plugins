@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { inboxGroups } from './review-inbox.js'
+import { inboxGroups, shortReason } from './review-inbox.js'
 
 test('同一对象的多条原因按栏归并；预算、旧记录和查不清不算人工决定或正常', () => {
   const row = {object_id:'a', kind:'identity_confirmation', audit_reason:'database_ambiguous'}
@@ -11,6 +11,13 @@ test('同一对象的多条原因按栏归并；预算、旧记录和查不清�
   assert.deepEqual(groups.system.map(x=>x.object_id), ['a','b','c'])
   assert.equal(groups.normal.length,0)
   assert.equal(groups.history.length,1)
+})
+test('首页提示按当前栏目解释证据；不能把旧结果说成本轮查清', () => {
+  const row = { kind: 'expected_target_missing', reason: '返回 51 超时 3' }
+  assert.match(shortReason(row, 'difference'), /预计的媒体库位置/)
+  assert.match(shortReason(row, 'history'), /这次还没有核对/)
+  assert.match(shortReason({current_job:false}, 'normal'), /以前的记录/)
+  assert.doesNotMatch(shortReason({kind:'unknown', reason:'返回 51 超时 3'}, 'system'), /返回|超时/)
 })
 import { layerLabel, mappingCounts, discProbeFacts } from './adjudication-view.js'
 
