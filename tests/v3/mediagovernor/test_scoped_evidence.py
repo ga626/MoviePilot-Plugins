@@ -101,7 +101,7 @@ def test_attachment_only_failure_does_not_block_primary_preview(tmp_path):
     assert G.preview_cache_usable({**preview, "_basis": "test"}, "test")
 
 
-@pytest.mark.parametrize("mode", ["linked", "missing", "wrong", "empty"])
+@pytest.mark.parametrize("mode", ["linked", "missing", "wrong", "empty", "mixed", "unknown"])
 def test_disc_reconciliation_scope(tmp_path, mode):
     adapter = LocalFixtureAdapter()
     root = tmp_path / "source" / "Disc.Title.2000"
@@ -114,10 +114,16 @@ def test_disc_reconciliation_scope(tmp_path, mode):
             source = marker / relative
             source.write_bytes(b"fixture")
             destination = target / "BDMV" / relative
-            if mode == "linked":
+            if mode in {"linked", "unknown"} or (mode == "mixed" and relative == "index.bdmv"):
                 destination.hardlink_to(source)
             elif mode == "wrong":
                 destination.write_bytes(b"wrong")
+    # Test-local filesystem oracle for the strict DTO contract; equal bytes alone do not count.
+    adapter.physical_key = lambda row: None if mode == "unknown" else (Path(row["path"]).stat().st_dev, Path(row["path"]).stat().st_ino)
+    adapter.supports_exact_absence = lambda storage: storage == "local"
+    def no_duplicate_pair_call(*_):
+        pytest.fail("disc leaves must use strict observations, not the legacy pair lookup")
+    adapter.relationship = no_duplicate_pair_call
     adapter.list_dir = lambda row: [adapter.get_item("local", str(child)) for child in Path(row["path"]).iterdir()]
     root_item = adapter.get_item("local", str(root))
     marker_item = adapter.get_item("local", str(marker))
@@ -128,6 +134,12 @@ def test_disc_reconciliation_scope(tmp_path, mode):
     inv = G.Inventory([obj], [{"path": str(target.parent), "storage": "local"}], [], [])
     service = G.GovernorService(tmp_path / "state", adapter)
     result = run_local_fixture(service, inv)
+    if mode != "empty":
+        facts = service.detail("disc")["relations"]["leaf_counts"]
+        assert sum(facts.values()) == 2
+        assert facts[{"linked":"same", "missing":"missing", "wrong":"different", "unknown":"unknown", "mixed":"same"}[mode]] == (1 if mode == "mixed" else 2)
+        if mode == "mixed":
+            assert facts["missing"] == 1
     if mode == "linked":
         assert len(result["normal"]) == 1, result
         assert service.detail("disc")["relations"]["disc_status"] == "checked"

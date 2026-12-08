@@ -1,9 +1,9 @@
-<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>MediaGovernor local contract harness</title></head><body>
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>作品审核台 · 本地演示</title><style>html{background:#141921;color:#ebeff3;color-scheme:dark;font-family:system-ui,sans-serif;--v-theme-surface:30,36,47;--v-theme-background:20,25,33;--v-theme-on-surface:235,239,243;--v-theme-primary:166,201,244}body{margin:auto;max-width:1200px}body>p{padding:0 20px;color:#bdc6d2}</style></head><body><p>本地交互演示 · 数据为示例，按钮只改变本页</p>
 <div id="app"></div>
 <script type="module">
 import { createApp } from 'vue'
 import AppPage from '/src/components/AppPage.vue'
-const item = { id: 'finding', object_id: 'unit', title: '本地交互合同样本', kind: 'identity_confirmation', reason: '模拟数据：不是 NAS 验收' }
+const item = { id: 'finding', object_id: 'unit', title: '本地交互合同样本', kind: 'identity_confirmation', audit_reason: 'database_ambiguous', reason: '同名作品，需核对年份（模拟数据）' }
 const snapshot = { status: { job: { status: 'completed', total: 1, done: 1, current: '模拟检查完成' }, objects: 1, read_only: false, pending_objects: 0, discovery_complete: true }, problems: [], confirmations: [item], errors: [], coverage: { note: '仅本地模拟接口' } }
 const candidate = { title: 'Sample film', year: '2001', media_type: 'movie', media_source: 'themoviedb', media_id: '7' }
 const detail = { id: 'unit', title: item.title, source: { object: { complete: true } }, identity_state: 'candidate', identity: {}, candidates: [candidate], provenance: 'needs_user_confirmation', digest: { container_hint: 'Sample', membership_review_required: true }, files: Array.from({ length: 201 }, (_, i) => ({ ref: `file-${i}`, name: `Sample file ${i + 1}` })), relations: { pairs: [], coverage: { checked_pairs: 0, pending_pairs: 0, note: '模拟范围' } } }
@@ -21,20 +21,29 @@ if (new URLSearchParams(location.search).has('auto-audit')) {
   detail.digest.membership_review_required = false
 }
 window.__governorCalls = []
+const discRow = { id:'disc-review', object_id:'disc', title:'原盘示例', kind:'relation_confirmation', reason:'两个结构文件中，一个尚未取得可比较的文件标识。' }
+const discDetail = { ...detail, id:'disc', title:discRow.title, identity_state:'verified', identity:{title:'原盘示例'}, digest:{}, preview:{disc_readonly:true}, relations:{disc_status:'checked',coverage:{disc_leaf_count:2,pending_pairs:0},leaf_counts:{same:1,different:0,missing:0,directory:0,unknown:1}} }
+if (!new URLSearchParams(location.search).has('auto-audit')) {
+  snapshot.confirmations.push(discRow); snapshot.status.read_only=true
+  snapshot.status.objects=3; snapshot.status.job.total=3; snapshot.status.job.done=3
+  snapshot.normal=[{object_id:'normal',title:'已核对示例',reason:'预期归档位置已关联。',current_job:true}]
+  detail.candidates.push({...candidate,year:'2021',media_id:'17'})
+}
 const copy = data => JSON.parse(JSON.stringify(data))
 const envelope = data => ({ success: true, data: copy(data) })
 const api = {
   async get(path) {
-    return envelope(path.endsWith('/findings') ? snapshot : detail)
+    return envelope(path.endsWith('/findings') ? snapshot : path.endsWith('/disc') ? discDetail : path.endsWith('/normal') ? {...detail,id:'normal',title:'已核对示例', identity_state:'verified',identity:{title:'已核对示例'}} : detail)
   },
   async post(path, body) {
     window.__governorCalls.push({ path, body: copy(body) })
+    if(path.endsWith('/disc-probe')) return envelope({scope:'single_saved_disc_leaf',path_match:{status:'matched'},target:{presence:'present',actual_type:'file'},relation:{status:'same'},strict_read_attempts:2})
     if (path.endsWith('/identity/search')) {
       detail.candidates = [{ ...candidate, title: body.query }]
       return envelope(detail)
     }
     if (path.endsWith('/identity/confirm')) {
-      detail.identity_state = 'confirmed'; detail.identity = { ...detail.candidates[0], ...body.mapping }
+      detail.identity_state = 'confirmed'; detail.identity = { ...detail.candidates.find(c=>body.candidate_key.split(':')[1]===c.media_id), ...body.mapping }; snapshot.confirmations=snapshot.confirmations.filter(r=>r.object_id!==body.object_id)
       detail.provenance = 'user_confirmed'
       detail.digest.membership_review_required = false
       return envelope({ accepted: true })
