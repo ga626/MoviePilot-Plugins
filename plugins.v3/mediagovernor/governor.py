@@ -26,6 +26,7 @@ from typing import Any
 from .adjudication import (REVISION, IdentityResolution, QueryResults, adjudicate_identity, associated, build_snapshot,
                            evaluate_candidate, extraction_packet, file_placement, physical_state, split_identity,
                            validate_queries, query_error_kind)
+from .source_translation import MAX_REFS, SourceTranslator
 from .source_evidence import disc_layout, nfo_identity, task_member_paths
 from .registration import (EVENT_LIMIT, SCHEMA as REGISTRATION_SCHEMA, event_receipt, project_registrations,
                            source_ref, task_ref, attach_member_intents, bound_intent_basis)
@@ -244,6 +245,67 @@ def is_sample(item: dict[str, Any]) -> bool:
     )
 
 
+def review_relative_parts(path: Any, root: Any) -> list[str]:
+    """Project only descendants of a known root. Never send mount/drive names to the tree."""
+    raw, base = normal_path(path), normal_path(root)
+    if not base or not raw.startswith(base + "/"):
+        return []
+    parts = raw[len(base) + 1:].split("/")
+    if any(not part or part in {".", ".."} or re.match(r"^[a-z]:", part, re.I) or any(ord(c) < 32 for c in part) for part in parts):
+        return []
+    return parts
+
+
+def review_destination(item: dict[str, Any], libraries: list[dict[str, Any]]) -> tuple[str, list[str]]:
+    """Choose the deepest configured root on the same storage without exposing its absolute path."""
+    storage = str(item.get("target_storage") or "local")
+    def label(lib):
+        return normal_path(lib.get("name") or lib.get("path")).rsplit("/", 1)[-1] or "媒体库"
+    for lib in sorted(libraries, key=lambda row: -len(normal_path(row.get("path")))):
+        if str(lib.get("storage") or "local") != storage:
+            continue
+        parts = review_relative_parts(item.get("target"), lib.get("path"))
+        if parts:
+            name = label(lib)
+            same_name = [row for row in libraries if label(row) == name]
+            return (f"{name}（{same_name.index(lib) + 1}）" if len(same_name) > 1 else name), parts
+    return "", []
+
+
+def review_file(row: dict[str, Any], root: dict[str, Any]) -> dict[str, Any]:
+    path = normal_path(row.get("path"))
+    storage = str(row.get("storage") or "local")
+    name = normal_path(row.get("name") or path).rsplit("/", 1)[-1] or "未命名"
+    kind = "dir" if row.get("type") == "dir" else "file"
+    parts = []
+    if storage == str(root.get("storage") or "local"):
+        parts = review_relative_parts(path, root.get("path"))
+        if path and path == normal_path(root.get("path")) and name not in {".", ".."}:
+            parts = [name]
+    role = "directory" if kind == "dir" else "sample" if is_sample(row) else "video" if is_media_file(row) else "attachment" if is_sidecar(row) else "other"
+    return {"ref": stable_id(storage, path), "name": name, "relative_parts": parts, "kind": kind, "role": role}
+
+
+def mapped_review_candidate(candidate: dict[str, Any], mapping: dict[str, Any] | None) -> dict[str, Any]:
+    candidate = dict(candidate)
+    if mapping is not None:
+        if not isinstance(mapping, dict) or set(mapping) - {"season", "episode_group", "epformat"}:
+            raise ValueError("季集映射格式无效")
+        if mapping.get("season") is not None and (isinstance(mapping["season"], bool) or not isinstance(mapping["season"], int) or not 0 <= mapping["season"] <= 999):
+            raise ValueError("季度必须是 0–999 的整数；0 表示特别篇")
+        if mapping.get("episode_group") is not None and (not isinstance(mapping["episode_group"], str) or len(mapping["episode_group"]) > 200):
+            raise ValueError("剧集组格式无效")
+        if mapping.get("epformat") is not None:
+            from app.schemas.transfer import EpisodeFormat
+            if not isinstance(mapping["epformat"], dict) or set(mapping["epformat"]) - {"format", "detail", "part", "offset"}:
+                raise ValueError("集数映射格式无效")
+            mapping = {**mapping, "epformat": EpisodeFormat(**mapping["epformat"]).model_dump(exclude_none=True)}
+        candidate.update(mapping)
+    if media_type_key(candidate.get("media_type")) not in {"movie", "tv"}:
+        raise ValueError("候选缺少电影/电视剧类型，不能确认")
+    return candidate
+
+
 def identity_key(identity: dict[str, Any] | None) -> str:
     if not identity:
         return ""
@@ -338,6 +400,12 @@ def work_folder(path: str) -> str:
     return re.sub(r"[^0-9a-z\u4e00-\u9fff]+", " ", re.sub(r"\b(?:19|20)\d{2}\b", "", value, flags=re.IGNORECASE)).strip().casefold()
 
 
+def candidate_synopsis(value: Any) -> dict[str, str]:
+    # Display-only public metadata; never turn a plot description into identity evidence or model input.
+    text = " ".join(value.split())[:320] if isinstance(value, str) else ""
+    return {"overview": text} if text else {}
+
+
 def identity_from_media(value: Any) -> dict[str, Any]:
     data = model_dict(value)
     source = data.get("media_source") or data.get("source") or data.get("scrape_source")
@@ -356,6 +424,7 @@ def identity_from_media(value: Any) -> dict[str, Any]:
         "category": str(data.get("category") or ""),
         "genres": [model_dict(item) or item for item in genres][:20],
         "aliases": media_aliases(data),
+        **candidate_synopsis(data.get("overview")),
         **{key: data[key] for key in ("season", "episode_group", "epformat") if data.get(key) is not None},
     }
 
@@ -374,7 +443,7 @@ def history_identity(row: dict[str, Any]) -> dict[str, Any]:
 
 
 def public_identity(identity: dict[str, Any]) -> dict[str, Any]:
-    return {**{key: identity.get(key) for key in ("title", "original_title", "year", "media_type", "media_source", "media_id", "category", "genres", "season", "episode_group", "epformat") if key in identity}, "aliases": media_aliases(identity)}
+    return {**{key: identity.get(key) for key in ("title", "original_title", "year", "media_type", "media_source", "media_id", "category", "genres", "season", "episode_group", "epformat") if key in identity}, "aliases": media_aliases(identity), **candidate_synopsis(identity.get("overview"))}
 
 
 def media_aliases(data: dict[str, Any]) -> list[str]:
@@ -390,7 +459,7 @@ def media_aliases(data: dict[str, Any]) -> list[str]:
 def merge_search_identity(rows: list[dict[str, Any]]) -> tuple[dict[str, Any], bool]:
     """同编号搜索记录的顺序不是真值；有冲突的年份必须回详情，不能提前筛掉。"""
     representative = min(rows, key=lambda row: (not bool(row.get("title")), not bool(row.get("original_title")),
-                                                 json_text(row, sort_keys=True)))
+                                                 json_text({k: v for k, v in row.items() if k != "overview"}, sort_keys=True)))
     years = {str(row["year"]) for row in rows if row.get("year")}
     aliases = set().union(*(set(media_aliases(row)) for row in rows))
     return {**representative, "year": next(iter(years)) if len(years) == 1 else "",
@@ -1474,15 +1543,31 @@ class MoviePilotAdapter:
             "下标是片段字符位置，end不包含。最多2词、96字符/词；无法提取返回空queries。\n"
             + json.dumps({"fragments": packet["fragments"]}, ensure_ascii=False, separators=(",", ":"))
         )
-        if "web_search_mode" not in inspect.signature(LLMHelper.get_llm).parameters:
+        options = {"streaming": False, "web_search_mode": "disabled"}
+        supported = inspect.signature(LLMHelper.get_llm).parameters
+        if "web_search_mode" not in supported:
             raise NotImplementedError("当前公开模型入口不能声明关闭联网")
+        if "thinking_level" in supported:
+            options["thinking_level"] = "off"
         async def call():
-            model = LLMHelper.get_llm(streaming=False, web_search_mode="disabled")
-            if inspect.isawaitable(model):
-                model = await model
-            if not callable(getattr(model, "ainvoke", None)):
-                raise NotImplementedError("模型没有支持取消的异步调用入口")
-            return await model.ainvoke(prompt)
+            owner = LLMHelper.get_llm(**options)
+            if inspect.isawaitable(owner):
+                owner = await owner
+            try:
+                model = owner
+                fields = getattr(type(owner), "model_fields", {})
+                limit = next((key for key in ("max_output_tokens", "max_tokens") if key in fields), None)
+                if limit and callable(getattr(owner, "model_copy", None)):
+                    model = owner.model_copy(update={limit: 512})
+                if not callable(getattr(model, "ainvoke", None)):
+                    raise NotImplementedError("模型没有支持取消的异步调用入口")
+                return await model.ainvoke(prompt)
+            finally:
+                close = getattr(LLMHelper, "close_llm", None)
+                if callable(close):
+                    result = close(owner)
+                    if inspect.isawaitable(result):
+                        await result
         response = asyncio.run(asyncio.wait_for(call(), timeout=AI_TIMEOUT_SECONDS))
         usage = getattr(response, "usage_metadata", None) or {}
         call_usage = {key: int(usage[key]) for key in ("input_tokens", "output_tokens", "total_tokens") if isinstance(usage, dict) and isinstance(usage.get(key), int)} or None
@@ -1497,12 +1582,14 @@ class MoviePilotAdapter:
 
 
 class GovernorService:
-    def __init__(self, data_path: Path, adapter: MoviePilotAdapter | None = None, *, ai_enabled: bool = False, read_only: bool = True, task_evidence_enabled: bool = False):
+    def __init__(self, data_path: Path, adapter: MoviePilotAdapter | None = None, *, ai_enabled: bool = False, translate_enabled: bool = False, read_only: bool = True, task_evidence_enabled: bool = False):
         self.ledger = Ledger(data_path / "governor-v5.sqlite3")
         self._invalidate_automatic_confirmations()
         self.ledger.execute("UPDATE jobs SET status='interrupted',phase='INTERRUPTED',current='宿主上次退出时任务未完成',finished_at=? WHERE status='running'", (utcnow(),))
         self.adapter = adapter or MoviePilotAdapter()
         self.ai_enabled = ai_enabled
+        self.translate_enabled = translate_enabled
+        self._translator = SourceTranslator()
         self.read_only = read_only
         self.task_evidence_enabled = task_evidence_enabled
         self.task_event_kinds: tuple[str, ...] = ()
@@ -2380,8 +2467,8 @@ class GovernorService:
     def _preview_items(preview: dict[str, Any]) -> list[dict[str, Any]]:
         return [row for row in preview.get("items") or [] if isinstance(row, dict)]
 
-    def _official_preview(self, obj: dict[str, Any], identity: dict[str, Any], job_id: str | None = None) -> dict[str, Any]:
-        deadline = time.monotonic() + 60
+    def _official_preview(self, obj: dict[str, Any], identity: dict[str, Any], job_id: str | None = None, *, budget_seconds: float = 60, allow_partial_timeout: bool = False) -> dict[str, Any]:
+        deadline = time.monotonic() + budget_seconds
         files = [row for row in obj.get("entries") or [] if row.get("type", "file") == "file" and is_media_file(row) and not is_sample(row)]
         parsed_files = container_names(files)
         derived = {}
@@ -2411,11 +2498,18 @@ class GovernorService:
         seen_sources = set()
         seen_targets = set()
         attachment_failures = 0
+        timed_out = False
         for method, arguments, selected in calls:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError("本作品官方预览超过总预算 60 秒，未生成可执行计划")
-            value = self._readonly_call(job_id, "官方预览", method, *arguments, timeout=min(MOVIEPILOT_TIMEOUT_SECONDS, remaining))
+            try:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("本作品官方预览等待超时，未生成可执行计划")
+                value = self._readonly_call(job_id, "官方预览", method, *arguments, timeout=min(MOVIEPILOT_TIMEOUT_SECONDS, remaining))
+            except TimeoutError:
+                if not allow_partial_timeout or not items:
+                    raise
+                timed_out = True
+                break
             response_items = self._preview_items(value)
             summary = value.get("summary") or {}
             before_attachment_failures = attachment_failures
@@ -2462,7 +2556,7 @@ class GovernorService:
         required = {normal_path(row.get("path")) for row in files}
         allowed = required
         represented = {normal_path(row.get("source")) for row in unique}
-        if required - represented or represented - allowed:
+        if (required - represented and not timed_out) or represented - allowed:
             failed_responses += 1
             messages.append("官方预览未覆盖本作品的完整文件集合，或带出了范围外文件")
         if len(represented) != len(unique):
@@ -2523,6 +2617,8 @@ class GovernorService:
         if mapping.get("status") == "unresolved" and not (target_missing or source_missing or request_failed or
                 failed_items or scope_conflicts or failed_responses != 1):
             validation_status = "mapping_unresolved"
+        if timed_out and validation_status in {"verified", "mapping_unresolved"}:
+            validation_status = "partial_timeout"
         if scope_conflicts:
             validation_status = "scope_mismatch"
         if not files:
@@ -2542,6 +2638,50 @@ class GovernorService:
         a, b = key_for(source), key_for(target)
         return ("same" if a == b else "different") if a and b else "unknown"
 
+    def _preview_disc_root(self, obj, identity, library_roots, read):
+        """Preview a single isolated movie disc as a directory; never enumerate its leaves."""
+        if media_type_key(identity.get("media_type")) != "movie":
+            return None
+        markers = [row for row in obj.get("entries", []) if row.get("type") == "dir" and item_name(row).casefold() in DISC_DIRECTORIES]
+        if len(markers) != 1:
+            return None
+        marker = markers[0]
+        storage = marker.get("storage") or "local"
+        root_path = source_parent(marker)
+        if not under(root_path, obj["root"].get("path")) or storage != (obj["root"].get("storage") or "local"):
+            return None
+        root = read("原盘源目录", self.adapter.get_item, storage, root_path)
+        if not root or root.get("type") != "dir" or normal_path(root.get("path")) != root_path or (root.get("storage") or "local") != storage:
+            return None
+        # Never call a directory preview when a sibling partition could enter it.
+        root_members = read("原盘源结构", self.adapter.list_dir, root)
+        if (sum(normal_path(row.get("path")) == normal_path(marker["path"]) and row.get("type") == "dir"
+                for row in root_members) != 1
+                or any(source_parent(row) != root_path or (row.get("storage") or storage) != storage
+                       for row in root_members)):
+            return None
+        if any((row.get("type") == "file" and is_media_file(row)) or
+               (row.get("type") == "dir" and item_name(row).casefold() not in {item_name(marker).casefold(), "certificate"})
+               for row in root_members):
+            return None
+        value = read("原盘官方预览", self.adapter.preview, root, identity)
+        items = self._preview_items(value)
+        if len(items) != 1 or (value.get("summary") or {}).get("failed") or not items[0].get("success"):
+            return None
+        item = items[0]
+        target_storage = item.get("target_storage") or "local"
+        target = normal_path(item.get("target"))
+        matching_roots = [row for row in library_roots
+                          if str(row.get("storage") or "local") == target_storage
+                          and under(target, row.get("path")) and target != normal_path(row.get("path"))]
+        policy = item.get("directory_policy") or {}
+        if (normal_path(item.get("source")) != root_path or str(item.get("source_storage") or storage) != storage
+                or not target or under(target, root_path) or under(root_path, target) or not matching_roots
+                or media_type_key(policy.get("media_type")) not in {"movie", "unknown"}):
+            return None
+        library_root = max(matching_roots, key=lambda row: len(normal_path(row["path"])))
+        return marker, root_path, root_members, item, library_root
+
     def _disc_reconciliation(self, obj, identity, inventory, job_id):
         """One directory preview; exact relative leaves only, never a global video pairing."""
         receipt = {"pairs": [], "coverage": {"scope": "disc_required_leaves", "unsupported_source_count": 1,
@@ -2551,45 +2691,14 @@ class GovernorService:
         if media_type_key(identity.get("media_type")) != "movie":
             return preview, receipt
         deadline = time.monotonic() + 60
-        markers = [row for row in obj.get("entries", []) if row.get("type") == "dir" and item_name(row).casefold() in DISC_DIRECTORIES]
-        if len(markers) != 1:
-            return preview, receipt
-        marker = markers[0]
-        storage = marker.get("storage") or "local"
-        root_path = source_parent(marker)
-        if not under(root_path, obj["root"].get("path")):
-            return preview, receipt
         try:
-            root = self._readonly_call(job_id, "原盘源目录", self.adapter.get_item, storage, root_path)
-            if not root or root.get("type") != "dir":
+            plan = self._preview_disc_root(obj, identity, inventory.library_roots, lambda label, method, *args: self._readonly_call(job_id, label, method, *args))
+            if not plan:
                 return preview, receipt
-            # Never call a directory preview when a sibling partition could enter it.
-            root_members = self._readonly_call(job_id, "原盘源结构", self.adapter.list_dir, root)
-            if (sum(normal_path(row.get("path")) == normal_path(marker["path"]) and row.get("type") == "dir"
-                    for row in root_members) != 1
-                    or any(source_parent(row) != root_path or (row.get("storage") or storage) != storage
-                           for row in root_members)):
-                return preview, receipt
-            if any((row.get("type") == "file" and is_media_file(row)) or
-                   (row.get("type") == "dir" and item_name(row).casefold() not in {item_name(marker).casefold(), "certificate"})
-                   for row in root_members):
-                return preview, receipt
-            value = self._readonly_call(job_id, "原盘官方预览", self.adapter.preview, root, identity)
-            items = self._preview_items(value)
-            if len(items) != 1 or (value.get("summary") or {}).get("failed") or not items[0].get("success"):
-                return preview, receipt
-            item = items[0]
+            marker, root_path, root_members, item, library_root = plan
+            storage = marker.get("storage") or "local"
             target_storage = item.get("target_storage") or "local"
             target = normal_path(item.get("target"))
-            matching_roots = [row for row in inventory.library_roots
-                              if str(row.get("storage") or "local") == target_storage
-                              and under(target, row.get("path")) and target != normal_path(row.get("path"))]
-            policy = item.get("directory_policy") or {}
-            if (normal_path(item.get("source")) != root_path or str(item.get("source_storage") or storage) != storage
-                    or not target or under(target, root_path) or under(root_path, target) or not matching_roots
-                    or media_type_key(policy.get("media_type")) not in {"movie", "unknown"}):
-                return preview, receipt
-            library_root = max(matching_roots, key=lambda row: len(normal_path(row["path"])))
             observed_root = self._readonly_call(job_id, "原盘媒体库根", self.adapter.get_item, target_storage, library_root["path"])
             if not observed_root or observed_root.get("type") != "dir":
                 return preview, {**receipt, "disc_status": "target_root_unavailable"}
@@ -3447,7 +3556,7 @@ class GovernorService:
                                  "pending_receipts": pending_events, "discarded_receipts": retention["discarded"] if retention else 0,
                                  "last_scope": json.loads(registration["payload_json"]) if registration else None},
                 "queued_rechecks": len(self.ledger.query("SELECT object_id FROM observations WHERE kind='recheck_queue' AND complete=0")),
-                "objects": (self.ledger.one("SELECT COUNT(*) count FROM objects WHERE status!='REMOVED'") or {}).get("count", 0), "readonly_inflight": self._read_inflight, "readonly_limit": MAX_READ_WORKERS, "ai_enabled": self.ai_enabled, "read_only": self.read_only}
+                "objects": (self.ledger.one("SELECT COUNT(*) count FROM objects WHERE status!='REMOVED'") or {}).get("count", 0), "readonly_inflight": self._read_inflight, "readonly_limit": MAX_READ_WORKERS, "ai_enabled": self.ai_enabled, "translate_enabled": self.translate_enabled, "read_only": self.read_only}
 
     def findings(self) -> dict[str, Any]:
         with self.ledger.read_snapshot():
@@ -3524,7 +3633,9 @@ class GovernorService:
         if not usable and identity_key(chosen) and not any(identity_key(value) == identity_key(chosen) for value in candidates):
             candidates.insert(0, chosen)
         file_groups = {}
-        entries = json.loads(obj["source_json"]).get("entries") or []
+        source_object = json.loads(obj["source_json"])
+        source_root = source_object.get("root") or {}
+        entries = source_object.get("entries") or []
         for row, parsed in zip(entries, container_names(entries)):
             hint = parsed.get("hint") or "未解析文件"
             if parsed.get("year") and parsed.get("episode") is None:
@@ -3548,8 +3659,46 @@ class GovernorService:
             "relations": json.loads(relations.get("payload_json") or "{}"),
             "digest": self._evidence(json.loads(obj["source_json"])),
             "file_groups": [{"hint": hint, "refs": refs, "count": len(refs)} for hint, refs in file_groups.items()],
-            "files": [{"ref": stable_id(row.get("storage") or "local", normal_path(row.get("path"))), "name": item_name(row)} for row in json.loads(obj["source_json"]).get("entries") or []],
+            "source_root_name": normal_path(source_root.get("name") or source_root.get("path")).rsplit("/", 1)[-1],
+            "files": [review_file(row, source_root) for row in entries],
         }
+
+    def translate_source(self, object_id, fingerprint_value, refs, include_title=False):
+        def result(status, message):
+            return {"status": status, "message": message, "translations": {}, "remaining": 0}
+
+        if not self.translate_enabled:
+            return result("disabled", "要看中文译注，请在媒体治理的插件设置中开启「手动翻译原文件名」。")
+        if (not isinstance(fingerprint_value, str) or not fingerprint_value or not isinstance(refs, list)
+                or not isinstance(include_title, bool) or (not refs and not include_title) or len(refs) > MAX_REFS
+                or any(not isinstance(ref, str) or not re.fullmatch(r"[a-f0-9]{24}", ref) for ref in refs)):
+            return result("invalid", "请选择这部作品的原文件，每次最多 500 项。")
+        row = self.ledger.one("SELECT fingerprint,source_json,status FROM objects WHERE id=?", (object_id,))
+        if not row or row["status"] == "REMOVED" or row["fingerprint"] != fingerprint_value:
+            return result("stale", "原文件清单已更新，请重新打开作品。")
+        source = json.loads(row["source_json"])
+        requested, names = set(refs), {}
+        for entry in source.get("entries", []):
+            path = normal_path(entry.get("path"))
+            if not path:
+                continue
+            ref = stable_id(entry.get("storage") or "local", path)
+            if ref in requested:
+                # 路径只在本地算 ref 与取 basename；绝不把路径送给模型。
+                names[ref] = (entry.get("name") or path.rsplit("/", 1)[-1], entry.get("type") == "dir")
+        if names.keys() != requested:
+            return result("stale", "文件选择已过期，请重新打开作品。")
+        if include_title:
+            root = source.get("root") or {}
+            # Only the registered leaf name is eligible; no candidate, label or caller-supplied input.
+            name = normal_path(root.get("name") or root.get("path")).rsplit("/", 1)[-1]
+            if name:
+                names = {"@title": (name, root.get("type") == "dir"), **names}
+        translated = self._translator.translate(names)
+        current = self.ledger.one("SELECT fingerprint,status FROM objects WHERE id=?", (object_id,))
+        if not current or current["status"] == "REMOVED" or current["fingerprint"] != fingerprint_value:
+            return result("stale", "原文件清单已更新，请重新打开作品。")
+        return translated
 
     def _disc_probe_snapshot(self, object_id: str) -> tuple:
         """Only the chosen object's saved inputs; no parsing, inventory or live preview."""
@@ -3736,7 +3885,105 @@ class GovernorService:
             if not current or current["fingerprint"] != detail["fingerprint"] or self.ledger.one("SELECT * FROM identities WHERE object_id=?", (object_id,)) != before:
                 raise ValueError("文件或人工选择已变化，请重新读取")
             self.ledger.save_identity(object_id, detail["identity_state"], detail["fingerprint"], detail["identity"], candidates[:12], detail["provenance"] or "needs_user_confirmation")
-        return self.detail(object_id)
+        result = self.detail(object_id)
+        matched = {identity_key(row) for row in rows or [] if identity_key(row)}
+        result["search_result"] = {"matched": len(matched), "shown_current": sum(identity_key(row) in matched for row in candidates[:12]), "limit": 12}
+        return result
+
+    def candidate_preview(self, object_id: str, fingerprint: str, candidate_key: str, file_refs: list[str] | None = None, mapping: dict[str, Any] | None = None) -> dict[str, Any]:
+        """A transient host preview for the chosen candidate. No ledger writes or transfer token."""
+        def snapshot():
+            with self.ledger.read_snapshot():
+                obj = self.ledger.one("SELECT fingerprint,source_json,status FROM objects WHERE id=?", (object_id,)) or {}
+                saved = self.ledger.one("SELECT * FROM identities WHERE object_id=?", (object_id,)) or {}
+                return obj, saved
+
+        obj, saved = snapshot()
+        if not fingerprint or obj.get("status") == "REMOVED" or obj.get("fingerprint") != fingerprint or saved.get("fingerprint") != fingerprint:
+            raise ValueError("作品或文件已变化，请重新打开作品")
+        source = json.loads(obj["source_json"])
+        if not source.get("complete") or source.get("fingerprint") != fingerprint:
+            raise ValueError("原文件还没有读完整，请先重新检查")
+        choices = [*json.loads(saved["candidates_json"]), json.loads(saved["identity_json"])]
+        chosen = next((row for row in choices if candidate_key and identity_key(row) == candidate_key), None)
+        if not chosen:
+            raise ValueError("这项候选已过期，请重新搜索")
+        candidate = mapped_review_candidate(chosen, mapping)
+        root = source.get("root") or {}
+        entries = source.get("entries") or []
+        files = [(review_file(entry, root), entry) for entry in entries]
+        if file_refs is None and self._evidence(source)["membership_review_required"] and not source.get("group_key", "").startswith("membership:"):
+            raise ValueError("这个容器有多组标题线索，请先选择属于这部作品的文件")
+        known = {file["ref"] for file, _entry in files}
+        if file_refs is not None:
+            if (not isinstance(file_refs, list) or not file_refs or not all(isinstance(ref, str) for ref in file_refs)
+                    or len(set(file_refs)) != len(file_refs) or not set(file_refs) <= known):
+                raise ValueError("所选文件已变化，请重新选择")
+            selected = set(file_refs)
+            files = [(file, entry) for file, entry in files if file["ref"] in selected]
+        if len({file["ref"] for file, entry in files}) != len(files):
+            raise ValueError("原文件清单有重复，请重新检查")
+        videos = [entry for file, entry in files if file["role"] == "video" and file["relative_parts"]]
+        rows = []
+        for file, _entry in files:
+            message = {"directory": "此处登记的是目录，不能按单个视频预测。", "attachment": "附件不参与正片预览。", "sample": "样片不参与正片预览。", "other": "这种文件不参与正片预览。"}.get(file["role"], "还没有可对照的目标。" if file["relative_parts"] else "不能确定此文件在作品目录中的位置。")
+            rows.append({"ref": file["ref"], "status": "unavailable" if file["role"] == "video" else "not_applicable", "target_parts": [], "message": message})
+        message = "这项清单没有可按文件预览的正片。"
+        mapping_warning = False
+        if videos:
+            try:
+                library_roots = self._readonly_call(None, "媒体库目录配置读取", self.adapter.directories, "library", timeout=3)
+                preview = self._official_preview({**source, "entries": videos}, candidate, budget_seconds=15, allow_partial_timeout=True)
+            except TimeoutError:
+                message = "MoviePilot 没有及时返回预览，可以稍后再试或先选少量文件。"
+            except Exception:  # A host exception can contain mount paths, provider URLs or raw responses.
+                message = "MoviePilot 没能为这个候选生成预览；可以换个候选或稍后再试。"
+            else:
+                validation = preview.get("validation") or {}
+                verdict = validation.get("status")
+                message = "MoviePilot 返回的文件与当前选择不一致，无法逐一对照。" if verdict == "scope_mismatch" else "MoviePilot 没有给出可核对的目标。"
+                if verdict in {"verified", "mapping_unresolved", "success_without_targets", "incomplete_targets", "partial_timeout"}:
+                    # Scope conflicts, duplicate ownership/targets, or a failed host call invalidate the receipt.
+                    if validation.get("summary_success"):
+                        hosts = {normal_path(item.get("source")): item for item in self._preview_items(preview)}
+                        outcomes = {item["ref"]: item["status"] for item in (preview.get("mapping") or {}).get("per_file", [])}
+                        for (file, entry), row in zip(files, rows):
+                            item = hosts.get(normal_path(entry.get("path"))) or {}
+                            if file["role"] != "video" or not file["relative_parts"] or not item.get("success", True) or not item.get("target"):
+                                continue
+                            library_label, parts = review_destination(item, library_roots)
+                            if not parts:
+                                row["message"] = "目标不在可核对的媒体库目录里。"
+                                continue
+                            warning = outcomes.get(file["ref"]) in {"conflict", "partial"}
+                            mapping_warning |= warning
+                            row.update(status="planned", target_library=library_label, target_parts=parts, message="请核对季集是否正确。" if warning else "")
+        elif source.get("disc_title") and len(files) == 1 and files[0][0]["relative_parts"] and files[0][0]["role"] == "directory":
+            # Show the host's whole-disc destination, not a made-up BDMV child path.
+            message = "MoviePilot 没有给出可核对的原盘目录。"
+            end = time.monotonic() + 15
+            def read(label, method, *args):
+                remaining = end - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError()
+                return self._readonly_call(None, label, method, *args, timeout=remaining)
+            try:
+                roots = read("媒体库目录配置读取", self.adapter.directories, "library")
+                plan = self._preview_disc_root(source, candidate, roots, read)
+                if plan:
+                    _marker, _root, _members, item, _lib = plan
+                    library_label, parts = review_destination(item, roots)
+                    if parts:
+                        rows[0].update(status="planned", target_library=library_label, target_parts=parts, message="这是整张原盘的目标目录；盘内文件没有逐个预览。")
+            except Exception:
+                pass  # No internal path or unverified guessed directory in the response.
+        if snapshot() != (obj, saved):
+            raise ValueError("预览期间作品或候选已变化，请重新打开作品")
+        planned = sum(row["status"] == "planned" for row in rows)
+        status = "partial" if planned and (mapping_warning or any(row["status"] == "unavailable" for row in rows)) else "ready" if planned else "unavailable"
+        if planned:
+            message = "部分文件或季集仍需核对。" if status == "partial" else "按当前整理规则预览，文件尚未移动。"
+        return {"candidate_key": candidate_key, "fingerprint": fingerprint, "status": status, "message": message, "rows": rows}
 
     def confirm_identity(self, object_id: str, candidate_key: str, file_refs: list[str] | None = None, mapping: dict[str, Any] | None = None) -> dict[str, Any]:
         detail = self.detail(object_id)
@@ -3745,22 +3992,7 @@ class GovernorService:
         candidate = next((row for row in detail["candidates"] if identity_key(row) == candidate_key), None)
         if not candidate:
             raise ValueError("候选已经过期，请重新检查")
-        candidate = dict(candidate)
-        if mapping is not None:
-            if not isinstance(mapping, dict) or set(mapping) - {"season", "episode_group", "epformat"}:
-                raise ValueError("季集映射格式无效")
-            if mapping.get("season") is not None and (isinstance(mapping["season"], bool) or not isinstance(mapping["season"], int) or not 0 <= mapping["season"] <= 999):
-                raise ValueError("季度必须是 0–999 的整数；0 表示特别篇")
-            if mapping.get("episode_group") is not None and (not isinstance(mapping["episode_group"], str) or len(mapping["episode_group"]) > 200):
-                raise ValueError("剧集组格式无效")
-            if mapping.get("epformat") is not None:
-                from app.schemas.transfer import EpisodeFormat
-                if not isinstance(mapping["epformat"], dict) or set(mapping["epformat"]) - {"format", "detail", "part", "offset"}:
-                    raise ValueError("集数映射格式无效")
-                mapping = {**mapping, "epformat": EpisodeFormat(**mapping["epformat"]).model_dump(exclude_none=True)}
-            candidate.update(mapping)
-        if media_type_key(candidate.get("media_type")) not in {"movie", "tv"}:
-            raise ValueError("候选缺少电影/电视剧类型，不能确认")
+        candidate = mapped_review_candidate(candidate, mapping)
         source = detail["source"].get("object") or {}
         saved = self.ledger.one("SELECT * FROM identities WHERE object_id=?", (object_id,)) or {}
         if not source.get("complete"):

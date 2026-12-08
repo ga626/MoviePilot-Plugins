@@ -148,7 +148,7 @@ def test_versions_api_and_frontend_contract_are_v5():
     plugin = module.MediaGovernor(); plugin.init_plugin({"enabled": False})
     assert plugin.get_render_mode() == ("vue", f"dist/v{version}/assets")
     assert [row["path"] for row in plugin.get_api()] == ["/audit/start", "/audit/status", "/findings",
-        "/objects/{object_id}", "/objects/{object_id}/disc-probe", "/identity/confirm", "/identity/search", "/repair/{object_id}"]
+        "/objects/{object_id}", "/objects/{object_id}/disc-probe", "/objects/{object_id}/translate", "/identity/confirm", "/identity/search", "/identity/preview", "/repair/{object_id}"]
     assert all(row["auth"] == "bear" for row in plugin.get_api())
 
 
@@ -304,17 +304,25 @@ def test_async_llm_rejects_old_ungrounded_query_schema(monkeypatch):
 
 
 def test_current_async_get_llm_contract_is_supported(monkeypatch):
+    events = []
     class Model:
+        model_fields = {"max_tokens": None}
+        def model_copy(self, *, update):
+            events.append(update); return Model()
         async def ainvoke(self, prompt): return types.SimpleNamespace(content='{"queries":[{"text":"Film","spans":[{"ref":"f0","start":0,"end":4}]}]}')
+    owner = Model()
     class Helper:
         @staticmethod
-        async def get_llm(streaming=False, web_search_mode=None):
-            assert web_search_mode == "disabled"
-            return Model()
+        async def get_llm(streaming=False, web_search_mode=None, thinking_level=None):
+            assert web_search_mode == "disabled" and thinking_level == "off"
+            return owner
+        @staticmethod
+        async def close_llm(model): events.append(model is owner)
         extract_text_content = staticmethod(lambda value: value)
     helper = types.ModuleType("app.agent.llm.helper"); helper.LLMHelper = Helper
     monkeypatch.setitem(sys.modules, "app.agent.llm.helper", helper)
     assert G.MoviePilotAdapter().ai_queries({"eligible": True, "fragments": [{"ref": "f0", "text": "Film.mkv"}]}) == ["Film"]
+    assert events == [{"max_tokens": 512}, True]
 
 
 def test_golden_audit_cases_replay_through_v5_classifier(tmp_path):

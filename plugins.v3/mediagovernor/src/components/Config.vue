@@ -2,7 +2,7 @@
 import { reactive } from 'vue'
 const props = defineProps({ initialConfig: { type: Object, default: () => ({}) } })
 const emit = defineEmits(['save', 'close'])
-const config = reactive({ enabled: false, ai_enabled: false, read_only: true, task_evidence_enabled: false, ...props.initialConfig })
+const config = reactive({ enabled: false, ai_enabled: false, translate_enabled: false, read_only: true, task_evidence_enabled: false, ...props.initialConfig })
 </script>
 <template>
   <main class="config-page">
@@ -13,11 +13,16 @@ const config = reactive({ enabled: false, ai_enabled: false, read_only: true, ta
     <p>只检查、保存身份选择和生成预览，不修改媒体。关闭不等于批准修复，仍须逐项预览和确认。</p>
     <label><input v-model="config.task_evidence_enabled" type="checkbox" /> 记录新下载和整理事件（试验，默认关闭）</label>
     <p>仅在插件账本保留近期事件的必要字段。不读取下载器或回补旧任务，不触发检查和整理。下次检查只在事件精确对应到源文件时刷新相应对象的预览。关闭后不再接收新事件，已存记录不删除。</p>
-    <label><input v-model="config.ai_enabled" type="checkbox" /> 允许 AI 提取脏文件名搜索词（默认关闭）</label>
-    <p>只在本地规则提取不出可用搜索词时使用；数据库报错、候选多或季集未知不会触发。开启表示允许将最多三个脱敏基名片段发给宿主已配置模型，可能计费；不发送路径、历史或整包文件清单。每项一次、最多两个搜索词，再回查数据库；AI不决定身份。</p>
-    <p>模型地址、协议、模型名和密钥在 MoviePilot 全局 LLM 设置配置；本插件不另存密钥。请勿把密钥粘贴到聊天。此开关不代表连接已验证，也不启用全局 Agent 或自动整理。关闭 AI 不影响规则、数据库和物理调查。</p>
-    <aside>本轮开发版本用于只读验证。公开接口不支持的关系只标未知；不会用 AI 猜测硬链接，也不会删除原始下载。</aside>
+    <section class="model-options" aria-labelledby="model-heading">
+      <h3 id="model-heading">AI 助手</h3>
+      <p>使用 MoviePilot 已配置的模型，无需为这个插件部署另一个助手。先在 <a href="#/setting?tab=system" target="_blank" rel="noopener">设定 → 系统 → 基础设置 ↗</a> 找到「启用智能助手」；展开后可以选择服务商和模型、配置授权，并用「测试调用」验证连接。</p>
+      <label><input v-model="config.translate_enabled" type="checkbox" /> 手动翻译原文件名</label>
+      <p>点作品里的「翻译」才会把短英文片名或集名发给模型；近期已有译注就直接复用。译文显示在原名旁边，不改文件名。每次最多 12 个不同标题，每小时最多 8 批。</p>
+      <label><input v-model="config.ai_enabled" type="checkbox" /> 检查时帮我提取搜索词</label>
+      <p>仅当本地规则找不到可用搜索词时使用。每部作品最多发 3 段脱敏文件名，每轮检查最多 8 批；模型只提取关键词，仍由数据库找候选。</p>
+      <p>两个开关默认关闭。调用可能消耗宿主模型额度，不发送目录或整份文件清单。AI 不选择作品，不决定文件去向。开关状态不代表已验证连接或余额。</p>
+    </section>
     <footer><button @click="emit('close')">关闭</button><button class="primary" @click="emit('save', config)">保存</button></footer>
   </main>
 </template>
-<style scoped>.config-page{padding:24px;color:rgb(var(--v-theme-on-background,232,231,241))}.config-page label{display:block;margin-top:18px;font-weight:650}.config-page p{margin:6px 0;color:rgba(var(--v-theme-on-surface,232,231,241),.65);font-size:13px}.config-page aside{margin-top:22px;padding:12px;border-radius:9px;background:rgba(33,150,243,.16);font-size:13px}.config-page footer{display:flex;justify-content:flex-end;gap:9px;margin-top:22px}.config-page button{border:0;border-radius:8px;padding:8px 13px;cursor:pointer}.config-page .primary{background:rgb(var(--v-theme-primary,139,92,246));color:white}</style>
+<style scoped>.config-page{padding:24px;color:rgb(var(--v-theme-on-background,232,231,241))}.config-page label{display:block;margin-top:18px;font-weight:650}.config-page p{margin:6px 0;color:rgba(var(--v-theme-on-surface,232,231,241),.65);font-size:13px}.model-options{margin-top:22px;padding-top:16px;border-top:1px solid rgba(var(--v-theme-on-surface),.14)}.model-options h3{font-size:1rem}.model-options a{color:rgb(var(--v-theme-primary));text-decoration:underline}.model-options a:focus-visible{outline:2px solid currentColor;outline-offset:3px}.config-page footer{display:flex;justify-content:flex-end;gap:9px;margin-top:22px}.config-page button{border:0;border-radius:8px;padding:8px 13px;cursor:pointer}.config-page .primary{background:rgb(var(--v-theme-primary,139,92,246));color:white}</style>

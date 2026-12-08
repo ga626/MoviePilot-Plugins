@@ -27,7 +27,7 @@ class MediaGovernor(_PluginBase):
     plugin_name = "媒体治理"
     plugin_desc = "逐作品核对当前文件与 MoviePilot 应有结果，找出整理失败和假成功。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "5.1.17"
+    plugin_version = "5.1.18"
     plugin_author = "MoviePilotMediaGovernor contributors"
     author_url = ""
     plugin_config_prefix = "mediagovernor_"
@@ -43,14 +43,19 @@ class MediaGovernor(_PluginBase):
             # 避免热重载后两个 worker 同时读写媒体状态。
             self._service = old_service
             self._service.ai_enabled = bool((config or {}).get("ai_enabled", False))
+            self._service.translate_enabled = (config or {}).get("translate_enabled") is True
             self._service.read_only = (config or {}).get("read_only") is not False
             self._service.task_evidence_enabled = (config or {}).get("task_evidence_enabled") is True
             if self._enabled:
                 self._register_transfer_events()
             return
         self._service = GovernorService(self.get_data_path(), ai_enabled=bool((config or {}).get("ai_enabled", False)),
+                                        translate_enabled=(config or {}).get("translate_enabled") is True,
                                         read_only=(config or {}).get("read_only") is not False,
                                         task_evidence_enabled=(config or {}).get("task_evidence_enabled") is True)
+        if old_service:
+            # 同一插件实例重新保存设置，不重置已用预算和正在执行的翻译互斥。
+            self._service._translator = old_service._translator
         if self._enabled:
             self._register_transfer_events()
 
@@ -63,13 +68,13 @@ class MediaGovernor(_PluginBase):
 
     @staticmethod
     def get_render_mode() -> tuple[str, str]:
-        return "vue", "dist/v5.1.17/assets"
+        return "vue", "dist/v5.1.18/assets"
 
     def get_sidebar_nav(self) -> list[dict[str, Any]]:
         return []
 
     def get_form(self) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-        return [], {"enabled": False, "ai_enabled": False, "read_only": True, "task_evidence_enabled": False}
+        return [], {"enabled": False, "ai_enabled": False, "translate_enabled": False, "read_only": True, "task_evidence_enabled": False}
 
     def get_page(self) -> list[dict[str, Any]]:
         return []
@@ -84,8 +89,10 @@ class MediaGovernor(_PluginBase):
             {"path": "/findings", "endpoint": self.api_findings, "methods": ["GET"], "auth": "bear", "summary": "读取问题、待确认项和读取错误", "response_model": GovernorResponse},
             {"path": "/objects/{object_id}", "endpoint": self.api_object, "methods": ["GET"], "auth": "bear", "summary": "读取单项私有证据", "response_model": GovernorResponse},
             {"path": "/objects/{object_id}/disc-probe", "endpoint": self.api_disc_probe, "methods": ["POST"], "auth": "bear", "summary": "只读核对原盘的一个已保存文件对", "response_model": GovernorResponse},
+            {"path": "/objects/{object_id}/translate", "endpoint": self.api_source_translation, "methods": ["POST"], "auth": "bear", "summary": "手动翻译本作品原文件标题，保留原名", "response_model": GovernorResponse},
             {"path": "/identity/confirm", "endpoint": self.api_identity_confirm, "methods": ["POST"], "auth": "bear", "summary": "保存一次用户确认的作品身份", "response_model": GovernorResponse},
             {"path": "/identity/search", "endpoint": self.api_identity_search, "methods": ["POST"], "auth": "bear", "summary": "按用户输入回查作品数据库候选，不使用 AI", "response_model": GovernorResponse},
+            {"path": "/identity/preview", "endpoint": self.api_identity_preview, "methods": ["POST"], "auth": "bear", "summary": "只读比较候选作品整理后的文件名，不保存选择", "response_model": GovernorResponse},
             {"path": "/repair/{object_id}", "endpoint": self.api_repair, "methods": ["POST"], "auth": "bear", "summary": "重新预览或执行单项官方重建", "response_model": GovernorResponse},
         ]
 
@@ -122,6 +129,19 @@ class MediaGovernor(_PluginBase):
         except Exception:  # noqa: BLE001 - 不回传存储内部异常和路径
             return GovernorResponse(success=False, message="单项诊断未完成，请核对作品条目和已保存的预览")
 
+    async def api_source_translation(self, object_id: str, request: Request) -> GovernorResponse:
+        if not self._enabled:
+            return GovernorResponse(success=False, message="媒体治理插件已停用。")
+        try:
+            body = await request.json()
+            if (not isinstance(body, dict) or not {"fingerprint", "file_refs"} <= set(body) <= {"fingerprint", "file_refs", "include_title"}
+                    or not isinstance(body.get("include_title", False), bool)):
+                return GovernorResponse(success=False, message="只能选择当前作品中已登记的文件。")
+            data = await asyncio.to_thread(self._service.translate_source, object_id, body["fingerprint"], body["file_refs"], body.get("include_title", False))
+            return GovernorResponse(success=True, data=data)
+        except Exception:  # 运行时及宿主错误不得包含私有参数或内部地址
+            return GovernorResponse(success=False, message="无法读取中文译注，原文件名不受影响。")
+
     async def api_identity_confirm(self, request: Request) -> GovernorResponse:
         try:
             if not self._enabled:
@@ -144,6 +164,20 @@ class MediaGovernor(_PluginBase):
             return GovernorResponse(success=True, data=data)
         except Exception as error:  # noqa: BLE001 - 用户搜索错误不改变已确认身份
             return GovernorResponse(success=False, message=str(error))
+
+    async def api_identity_preview(self, request: Request) -> GovernorResponse:
+        if not self._enabled:
+            return GovernorResponse(success=False, message="插件已停用，不能读取预览")
+        try:
+            body = await request.json()
+            if not isinstance(body, dict) or set(body) - {"object_id", "fingerprint", "candidate_key", "file_refs", "mapping"}:
+                raise ValueError("预览选项格式不正确")
+            data = await asyncio.to_thread(self._service.candidate_preview, str(body.get("object_id") or ""), str(body.get("fingerprint") or ""), str(body.get("candidate_key") or ""), body.get("file_refs"), body.get("mapping"))
+            return GovernorResponse(success=True, data=data)
+        except ValueError as error:
+            return GovernorResponse(success=False, message=str(error) if type(error) is ValueError else "预览选项格式不正确")
+        except Exception:
+            return GovernorResponse(success=False, message="暂时无法读取预览，请重新打开作品")
 
     async def api_repair(self, object_id: str, request: Request) -> GovernorResponse:
         try:

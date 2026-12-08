@@ -1,10 +1,26 @@
 <script setup>
-import { computed, ref, watch } from 'vue'
+import { computed, onMounted, onBeforeUnmount, ref, watch } from 'vue'
 import { inboxGroups, shortReason } from '../lib/review-inbox.js'
 const props = defineProps({ snapshot: { type: Object, required: true } })
 defineEmits(['open'])
 const groups = computed(() => inboxGroups(props.snapshot))
 const tabs = { decision: '需要你确认', difference: '整理结果有出入', system: '暂时查不清', normal: '已在预计位置找到', notice: '其他提醒', history: '以前的结果' }
+const help = {
+  decision: '需要你认出作品，或确认文件对应哪一季、哪一集。点开作品可比较候选；查看不会保存选择。',
+  difference: '已经找到具体出入，例如预计的位置没有文件，或那里是另一个文件。点开可核对是哪一项。',
+  system: '有些资料没读到，或现有线索还不够。你暂时不用做选择，也不能据此判定文件缺失。'
+}
+const openHelp = ref(''), pinned = ref(''), helpNav = ref(null)
+function dismissHelp () { openHelp.value = ''; pinned.value = '' }
+function toggleHelp (key) {
+  if (pinned.value === key) dismissHelp()
+  else { pinned.value = key; openHelp.value = key }
+}
+function leaveHelp (key) { if (openHelp.value === key && pinned.value !== key) openHelp.value = '' }
+function outsideHelp (event) { if (!helpNav.value?.contains(event.target)) dismissHelp() }
+function escapeHelp (event) { if (event.key === 'Escape' && openHelp.value) { dismissHelp(); event.stopPropagation() } }
+onMounted(() => { document.addEventListener('pointerdown', outsideHelp); document.addEventListener('keydown', escapeHelp, true) })
+onBeforeUnmount(() => { document.removeEventListener('pointerdown', outsideHelp); document.removeEventListener('keydown', escapeHelp, true) })
 const icons = { decision: 'M4 5h16v11H9l-5 4z', difference: 'M4 8h15m-4-4 4 4-4 4M20 16H5m4-4-4 4 4 4', system: 'M12 3v9l5 3M3 12a9 9 0 1 0 3-7', normal: 'm4 12 5 5L20 6', notice: 'M12 4v10m0 3v2', history: 'M4 4v5h5m-5 0a9 9 0 1 1 0 7' }
 const active = ref('decision'), query = ref(''), limit = ref(20)
 const view = ref('cards')
@@ -13,9 +29,17 @@ watch([active, query], () => { limit.value = 20 })
 </script>
 <template>
   <section class="inbox" aria-label="作品审核收件箱">
-    <nav aria-label="按任务查看"><button v-for="(label,key) in tabs" :key="key" :aria-pressed="active===key" @click="active=key; query=''">
-      <svg aria-hidden="true" viewBox="0 0 24 24"><path :d="icons[key]"/></svg>{{ label }} <b>{{ groups[key].length }}</b>
-    </button></nav>
+    <nav ref="helpNav" aria-label="按任务查看">
+      <div v-for="(label,key) in tabs" :key="key" class="nav-item">
+        <button type="button" :aria-pressed="active===key" @click="active=key; query=''; dismissHelp()">
+          <svg aria-hidden="true" viewBox="0 0 24 24"><path :d="icons[key]"/></svg>{{ label }} <b>{{ groups[key].length }}</b>
+        </button>
+        <span v-if="help[key]" class="hint" @pointerenter="e => { if (e.pointerType==='mouse') openHelp=key }" @pointerleave="leaveHelp(key)" @focusout="dismissHelp()">
+          <button type="button" class="hint-button" :aria-label="`${label}：栏目说明`" :aria-expanded="openHelp===key" :aria-describedby="openHelp===key ? 'review-section-help-'+key : undefined" @focus="openHelp=key" @click="toggleHelp(key)">?</button>
+          <span v-if="openHelp===key" :id="'review-section-help-'+key" role="tooltip" class="hint-body">{{ help[key] }}</span>
+        </span>
+      </div>
+    </nav>
     <header>
       <h2>{{ tabs[active] }}</h2>
       <div class="tools">
@@ -46,6 +70,11 @@ nav button, .more, .view-choices button { background: transparent; border: 1px s
 nav button { display: inline-flex; align-items: center; gap: .4rem }
 nav button[aria-pressed=true], .view-choices button[aria-pressed=true] { background: var(--primary-soft); border-color: currentColor; color: var(--primary) }
 svg { width: 1.1rem; height: 1.1rem; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round }
+.nav-item, .hint { display:inline-flex; align-items:center }
+.nav-item { position:relative; max-width:100% }
+nav .hint-button { border:1px solid var(--line); border-radius:50%; width:1.5rem; height:1.5rem; justify-content:center; padding:0; color:var(--muted); font-size:.86rem }
+.hint-body { position:absolute; z-index:4; inset-block-start:calc(100% + .1rem); inset-inline-start:0; width:max-content; max-width:min(16rem, calc(100vw - 4rem)); padding:.65rem .8rem; border:1px solid var(--line); border-radius:.5rem; color:var(--ink); background:var(--surface); box-shadow:0 3px 12px rgb(var(--v-theme-on-surface) / .12); line-height:1.5; font-size:.94rem }
+@media(max-width:650px){ nav { position:relative } .nav-item { position:static } .hint-body { inset-inline:0; width:auto; max-width:none } }
 header { justify-content: space-between; padding: 1.2rem 0 .8rem }
 h2 { margin: 0; font-size: 1.3rem }
 input, .view-choices { border: 1px solid var(--line); border-radius: .5rem; background: var(--surface) }
