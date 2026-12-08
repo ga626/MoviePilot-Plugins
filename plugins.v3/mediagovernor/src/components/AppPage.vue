@@ -353,7 +353,7 @@ onBeforeUnmount(() => { window.clearInterval(timer); refreshRevision++; detailRe
     <section class="hero">
       <div>
         <h1>作品审核台</h1>
-        <p class="lead small">MediaGovernor 5.1.16 · {{ readOnly ? '只读模式' : '已允许修复预览与确认' }}</p>
+        <p class="lead small">MediaGovernor 5.1.17 · {{ readOnly ? '只读模式' : '已允许修复预览与确认' }}</p>
       </div>
       <div class="actions">
         <button v-if="running" class="secondary" :disabled="stopping" @click="cancel">{{ stopping ? '正在停止…' : '停止检查' }}</button>
