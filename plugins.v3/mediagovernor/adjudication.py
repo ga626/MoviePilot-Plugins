@@ -6,7 +6,7 @@ import unicodedata
 from typing import Any, NamedTuple
 
 REVISION = "independent-evidence-v4-scoped-review"
-QUERY_REVISION = "source-span-query-v1"
+QUERY_REVISION = "source-quote-query-v2"
 MAPPING_KEYS = ("season", "episode_group", "epformat", "offset")
 
 
@@ -28,14 +28,22 @@ class QueryResults(dict):
 def query_error_kind(error):
     if isinstance(error, (ImportError, NotImplementedError)):
         return "unsupported"
-    if isinstance(error, TimeoutError):
+    kind = type(error).__name__
+    if isinstance(error, TimeoutError) or kind in {"APITimeoutError", "ReadTimeout", "ConnectTimeout"}:
         return "timeout"
     code = getattr(error, "status_code", None) or getattr(getattr(error, "response", None), "status_code", None)
+    body = getattr(error, "body", None)
+    detail = body.get("error", body) if isinstance(body, dict) else {}
+    reason = (detail.get("code") or detail.get("type")) if isinstance(detail, dict) else None
+    if code == 402 or reason in ("insufficient_quota", "billing_hard_limit_reached", "insufficient_balance"):
+        return "quota_exhausted"
+    if kind == "LLMProviderAuthError":
+        return "authentication_error"
     if code in (401, 403, 429, 400, 404):
         return {401: "authentication_error", 403: "permission_error", 429: "rate_limited", 400: "request_rejected", 404: "endpoint_or_model_unavailable"}[code]
     if isinstance(error, ValueError):
         return "format_error"
-    if isinstance(error, (ConnectionError, OSError)):
+    if isinstance(error, (ConnectionError, OSError)) or kind in {"APIConnectionError", "ConnectError"}:
         return "network_error"
     return "error"
 
@@ -195,12 +203,22 @@ def extraction_packet(fragments, *, usable_titles, complete, mixed=False):
             "schema": QUERY_REVISION, "fragments": safe}
 
 
-def validate_queries(value, packet):
+def grounded_query_rows(value, packet):
     if not isinstance(value, dict) or set(value) != {"queries"} or not isinstance(value["queries"], list) or len(value["queries"]) > 2:
         raise ValueError("query_schema_invalid")
     fragments = {row["ref"]: row["text"] for row in packet.get("fragments", [])}
     result = []
     for row in value["queries"]:
+        if isinstance(row, dict) and set(row) == {"ref", "quote"}:
+            # 只接收原片段中的连续原文。位置和去噪后的搜索词都由本地生成。
+            ref, quote = row["ref"], row["quote"]
+            if not isinstance(ref, str) or ref not in fragments or not isinstance(quote, str) or not 0 < len(quote) <= 96:
+                raise ValueError("query_schema_invalid")
+            start = fragments[ref].find(quote)
+            if start < 0:
+                raise ValueError("query_not_source_grounded")
+            row = {"text": re.sub(r"[._\s]+", " ", quote).strip(),
+                   "spans": [{"ref": ref, "start": start, "end": start + len(quote)}]}
         if not isinstance(row, dict) or set(row) != {"text", "spans"} or not isinstance(row["text"], str) or not 0 < len(row["text"]) <= 96:
             raise ValueError("query_schema_invalid")
         spans = row["spans"]
@@ -208,7 +226,7 @@ def validate_queries(value, packet):
             raise ValueError("query_spans_invalid")
         pieces = []
         for span in spans:
-            if not isinstance(span, dict) or set(span) != {"ref", "start", "end"} or span["ref"] not in fragments:
+            if not isinstance(span, dict) or set(span) != {"ref", "start", "end"} or not isinstance(span["ref"], str) or span["ref"] not in fragments:
                 raise ValueError("query_spans_invalid")
             text, start, end = fragments[span["ref"]], span["start"], span["end"]
             if type(start) is not int or type(end) is not int or not 0 <= start < end <= len(text):
@@ -216,6 +234,10 @@ def validate_queries(value, packet):
             pieces.append(text[start:end])
         if query_key(row["text"]) != query_key(" ".join(pieces)) or not usable_query(row["text"]):
             raise ValueError("query_not_source_grounded")
-        if row["text"] not in result:
-            result.append(row["text"])
+        if all(query_key(prior["text"]) != query_key(row["text"]) for prior in result):
+            result.append(row)
     return result
+
+
+def validate_queries(value, packet):
+    return [row["text"] for row in grounded_query_rows(value, packet)]

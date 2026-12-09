@@ -1,6 +1,6 @@
 <script setup>
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
-import { candidateFacts, candidateKey, candidateList, candidateTitle, folderRows, inventoryTree, optionLabel, pathParts, scopeFiles, sourceFiles } from '../lib/candidate-desk.js'
+import { candidateFacts, candidateKey, candidateList, candidateTitle, applyNameReceipt, pendingNameRefs, folderRows, inventoryTree, optionLabel, pathParts, scopeFiles, sourceFiles } from '../lib/candidate-desk.js'
 
 const props = defineProps({ detail: { type: Object, required: true }, picked: Object, activeIdentity: Object, editable: Boolean,
   query: String, searchState: String, busy: Boolean, translationEnabled: Boolean, mapping: Object, fileRefs: { type: Array, default: () => [] }, apiPost: { type: Function, required: true } })
@@ -32,26 +32,41 @@ function markRefs (ids, add = true) {
 function displayTarget (row) { return row?.status === 'planned' && pathParts(row.target_parts).length ? [...(pathParts([row.target_library]).length ? [row.target_library] : []), ...row.target_parts].join(' / ') : row?.message || '没有可确认的目标位置' }
 function choose (value) { emit('pick', candidates.value.find(c => candidateKey(c) === value) || null) }
 
-// A translation is requested only by a click. The browser passes file IDs, never names or paths.
-const translations = ref({})
-const translationDone = ref(new Set())
-const rootTranslated = ref(false)
+// Send only registered file IDs. The user chooses when to look up a title.
+const nameResults = ref({})
+const nameQueries = ref({})
+const doneRefs = ref(new Set())
+const attempted = ref(new Map())
 const rootInScope = computed(() => Boolean(props.detail.source_root_name && !directory.value.length && !focused.value))
-const wantRoot = computed(() => rootInScope.value && !rootTranslated.value)
+const wantRoot = computed(() => rootInScope.value && !doneRefs.value.has('@title'))
 const translating = ref(false)
 const translationNote = ref('')
-const showTranslationHelp = ref(false)
-const translationScope = computed(() => inScope.value.filter(f => !translationDone.value.has(f.ref)))
+const translationScope = computed(() => pendingNameRefs(inScope.value, doneRefs.value, attempted.value))
+const queryTerm = computed(() => {
+  if (focused.value) return nameQueries.value[focused.value] || ''
+  if (rootInScope.value && nameQueries.value['@title']) return nameQueries.value['@title']
+  const known = new Set(inScope.value.map(f => nameQueries.value[f.ref]).filter(Boolean))
+  return known.size === 1 ? [...known][0] : ''
+})
+function searchOriginal () {
+  if (props.busy || !queryTerm.value) return
+  if (!props.editable) emit('edit')
+  emit('update:query', queryTerm.value)
+  emit('search')
+}
 let translationGeneration = 0
 const sourceSignature = computed(() => JSON.stringify([props.detail.id, props.detail.fingerprint]))
-watch(sourceSignature, () => {
-  translationGeneration++; translating.value = false; translations.value = {}; translationDone.value = new Set(); rootTranslated.value = false; translationNote.value = ''; navigate([])
+const nameEvidence = computed(() => JSON.stringify([sourceSignature.value, props.translationEnabled,
+  candidates.value.map(c => [candidateKey(c), c.title, c.original_title, c.year, c.aliases])]))
+watch(sourceSignature, () => navigate([]), { flush: 'sync' })
+watch(nameEvidence, () => {
+  translationGeneration++; translating.value = false; nameResults.value = {}; nameQueries.value = {}
+  doneRefs.value = new Set(); attempted.value = new Map(); translationNote.value = ''
 }, { flush: 'sync' })
 watch(() => [directory.value, focused.value], () => { translationNote.value = '' })
 async function translateHere () {
-  if (!props.translationEnabled) { showTranslationHelp.value = !showTranslationHelp.value; return }
   if (translating.value) return
-  const refs = translationScope.value.slice(0, 500).map(f => f.ref)
+  const refs = translationScope.value.slice(0, 500)
   const includeRoot = wantRoot.value
   if (!refs.length && !includeRoot) return
   const seq = ++translationGeneration
@@ -61,15 +76,19 @@ async function translateHere () {
       fingerprint: props.detail.fingerprint, file_refs: refs, ...(includeRoot ? { include_title: true } : {})
     })
     if (seq !== translationGeneration) return
-    const known = new Set(includeRoot ? ['@title', ...refs] : refs)
-    const updated = Object.fromEntries(Object.entries(result?.translations || {}).filter(([ref, text]) => known.has(ref) && typeof text === 'string' && text))
-    translations.value = { ...translations.value, ...updated }
-    if (['translated', 'no_titles', 'no_translation'].includes(result?.status)) {
-      translationDone.value = new Set([...translationDone.value, ...refs]); if (includeRoot) rootTranslated.value = true
+    const names = applyNameReceipt(result, includeRoot ? ['@title', ...refs] : refs)
+    nameResults.value = { ...nameResults.value, ...names.display }
+    nameQueries.value = { ...nameQueries.value, ...names.queries }
+    doneRefs.value = new Set([...doneRefs.value, ...names.done])
+    const visits = new Map(attempted.value)
+    for (const id of refs) visits.set(id, seq)
+    attempted.value = visits
+    if (view === JSON.stringify([directory.value, focused.value])) {
+      const beyondPage = translationScope.value.some(id => !attempted.value.has(id))
+      translationNote.value = beyondPage ? '还有原文件未查询，可继续查作品中文名。' : result?.message || '暂时没有找到中文名，可以用原名查数据库。'
     }
-    if (view === JSON.stringify([directory.value, focused.value])) translationNote.value = result?.message || '没有取得中文译注，原文件名仍可查看。'
   } catch {
-    if (seq === translationGeneration) translationNote.value = '未能读取译注，原文件名仍可查看。'
+    if (seq === translationGeneration && view === JSON.stringify([directory.value, focused.value])) translationNote.value = '暂时查不到中文名，可以再试一次。'
   } finally { if (seq === translationGeneration) translating.value = false }
 }
 
@@ -130,9 +149,11 @@ onBeforeUnmount(() => { generation++; translationGeneration++; clearTimeout(time
       <section class="pane" aria-label="原文件">
         <header class="heading"><h3>原文件</h3><span class="muted">{{ files.length }} 项</span></header>
         <p v-if="sourceTitle" class="source-name" title="原始名称">{{ sourceTitle }}</p>
-        <div v-if="files.length || detail.source_root_name" class="translate-tools"><button type="button" class="quiet" :disabled="translating || (translationEnabled && !wantRoot && !translationScope.length)" @click="translateHere">{{ translating ? '正在翻译…' : focused ? '翻译这个原文件名' : rootInScope ? '翻译原始标题和文件名' : '翻译本目录原名' }}</button><span v-if="translationEnabled && !translating && (wantRoot || translationScope.length)" class="hint">使用 MoviePilot 的 AI</span></div>
-        <p v-if="showTranslationHelp && !translationEnabled" class="muted" role="status">翻译尚未开启。在「我的插件 → 媒体治理 → 设置」打开「手动翻译原文件名」。模型在 MoviePilot 的系统设置里配置。</p>
-        <p v-if="rootInScope && translations['@title']" class="translation">「{{ detail.source_root_name }}」的 AI 译注：{{ translations['@title'] }}</p>
+        <div v-if="files.length || detail.source_root_name" class="translate-tools">
+          <button type="button" class="quiet" :disabled="translating || (!wantRoot && !translationScope.length)" @click="translateHere">{{ translating ? '正在查作品中文名…' : '查作品中文名' }}</button>
+          <button v-if="queryTerm" type="button" class="quiet" :disabled="busy" @click="searchOriginal">用原名搜索</button>
+        </div>
+        <p v-if="rootInScope && nameResults['@title']" class="translation">「{{ detail.source_root_name }}」 · {{ nameResults['@title'] }}</p>
         <p v-if="translationNote" class="muted" role="status">{{ translationNote }}</p>
         <nav class="crumbs" aria-label="原文件夹位置"><button type="button" :aria-current="!directory.length ? 'location' : undefined" @click="navigate([])">{{ rootName }}</button><template v-for="(part, i) in directory" :key="i"><span aria-hidden="true">/</span><button type="button" :aria-current="i === directory.length - 1 ? 'location' : undefined" @click="navigate(directory.slice(0, i + 1))">{{ part }}</button></template></nav>
         <p v-if="!detail.source?.object?.complete" class="muted">这里只显示已经读到的文件，清单还不完整。</p>
@@ -140,8 +161,8 @@ onBeforeUnmount(() => { generation++; translationGeneration++; clearTimeout(time
         <details v-if="needsScope" class="scope"><summary>选择属于这部作品的文件（已选 {{ fileRefs.length }}）</summary><p>有几组不同的标题，请勾选左侧文件，也可以按标题选一组。</p><div class="scope-actions"><button v-for="group in detail.file_groups || []" :key="group.hint" type="button" class="quiet" @click="markRefs(group.refs || [])">{{ group.hint }} · {{ group.count }} 项</button><button v-if="fileRefs.length" type="button" class="quiet" @click="emit('update:fileRefs', [])">清空所选</button></div></details>
         <ul class="files" aria-label="当前文件夹"><li v-for="row in visibleRows" :key="row.key">
           <input v-if="needsScope && row.ref" type="checkbox" :aria-label="`采用候选时包含 ${row.name}`" :checked="refsSet.has(row.ref)" @change="markRefs([row.ref], $event.target.checked)" />
-          <button v-if="row.folder" type="button" class="entry" @click="navigate([...directory, row.name])"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7V5h6l2 2h10v13H3Z"/></svg><span class="entry-text">{{ row.name }}<span v-if="translations[row.ref]" class="translation">AI 译注：{{ translations[row.ref] }}</span></span><span class="arrow" aria-hidden="true">›</span></button>
-          <template v-else><button type="button" class="entry" :aria-pressed="focused === row.ref" @click="focusFile(row.ref)"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 3h8l4 4v14H6Zm8 0v5h4"/></svg><span class="entry-text">{{ row.name }}<span v-if="!row.located" class="hint">上层目录未知</span><span v-if="translations[row.ref]" class="translation">AI 译注：{{ translations[row.ref] }}</span></span></button></template>
+          <button v-if="row.folder" type="button" class="entry" @click="navigate([...directory, row.name])"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7V5h6l2 2h10v13H3Z"/></svg><span class="entry-text">{{ row.name }}<span v-if="nameResults[row.ref]" class="translation">{{ nameResults[row.ref] }}</span></span><span class="arrow" aria-hidden="true">›</span></button>
+          <template v-else><button type="button" class="entry" :aria-pressed="focused === row.ref" @click="focusFile(row.ref)"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 3h8l4 4v14H6Zm8 0v5h4"/></svg><span class="entry-text">{{ row.name }}<span v-if="!row.located" class="hint">上层目录未知</span><span v-if="nameResults[row.ref]" class="translation">{{ nameResults[row.ref] }}</span></span></button></template>
         </li></ul>
         <p v-if="!sourceRows.length" class="muted">没有已登记的下一级文件。</p>
         <button v-if="fileLimit < sourceRows.length" type="button" class="quiet" @click="fileLimit+=40">显示更多文件（还有 {{ sourceRows.length - fileLimit }} 项）</button>

@@ -69,3 +69,31 @@ export function searchFeedback (result) {
   if (r.shown_current < r.matched) return `这次找到 ${r.matched} 部，菜单先列出 ${r.shown_current} 部。可以加上年份或换一个更具体的片名。`
   return `这次找到 ${r.shown_current} 部${result.candidates?.length > r.shown_current ? '，排在之前的候选前面' : ''}。`
 }
+
+
+// Prioritize untouched refs across pages. Unanswered refs stay eligible.
+export function pendingNameRefs (files, done, attempted) {
+  return files.map(file => file.ref).filter(ref => !done.has(ref))
+    .sort((a, b) => (attempted.get(a) || 0) - (attempted.get(b) || 0))
+}
+
+export function applyNameReceipt (receipt, requested) {
+  const known = new Set(requested), display = {}, queries = {}
+  const done = new Set((Array.isArray(receipt?.done_refs) ? receipt.done_refs : []).filter(id => known.has(id)))
+  const ambiguous = new Set(Array.isArray(receipt?.ambiguous_refs) ? receipt.ambiguous_refs : [])
+  for (const id of known) {
+    const record = receipt?.catalog_names?.[id]
+    const suggestion = receipt?.translations?.[id]
+    const term = receipt?.search_terms?.[id]
+    if (typeof term === 'string' && term.trim()) queries[id] = term
+    if (typeof record?.title === 'string' && record.title) {
+      display[id] = `${record.source || '数据库'} 候选名 · ${record.title}`
+    } else if (ambiguous.has(id)) {
+      display[id] = '有同名候选，请比较年份和类型。'
+    } else if (typeof suggestion === 'string' && suggestion) {
+      display[id] = `AI 建议 · ${suggestion}`
+    }
+    if (display[id]) done.add(id)
+  }
+  return { display, queries, done }
+}

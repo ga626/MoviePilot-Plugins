@@ -21,7 +21,16 @@ const candidates=[{title:'潮汐',original_title:'Tides',aliases:['海潮'],year
 const files=ids.map((ref,i)=>({ref,name:i===2?'Cover.jpg':i===3?'Loose.mkv':'Tides.mkv',kind:'file',role:i===2?'attachment':'video',relative_parts:i===3?[]:[i===0?'Season 1':'Season 2',i===2?'Cover.jpg':'Tides.mkv']}));
 const object={ id:'desk-test',fingerprint:'fixture:current',title:'Tides.1080p.TEST', source_root_name:'Tides',digest:{container_hint:'Tides', membership_review_required:multi}, source:{object:{complete:true}}, files,candidates, file_groups:[{hint:'Tides',count:2,refs:ids.slice(0,2)}],identity_state:'candidate',identity:{} };
 const audit={status:{job:{status:'completed',id:'audit',total:1,done:1},read_only:true,translate_enabled:!query.has('off')},problems:[],errors:[],confirmations:[{id:'f',object_id:'desk-test',title:'潮汐 · 合成样本',kind:'identity_confirmation',current_job:true,audit_reason:'database_ambiguous'}]};
-const wrap=x=>({data:{success:true,data:structuredClone(x)}}),api={get:async path=>wrap(path.endsWith('/findings')?audit:object),post:async(path,body)=>{calls.push([path,structuredClone(body)]);if(path.endsWith('/identity/search'))return wrap(object);if(path.endsWith('/translate'))return wrap({status:'translated',message:'原文件名保留。',translations:{...Object.fromEntries(body.file_refs.map(id=>[id,'潮汐示例'])),...(body.include_title?{'@title':'潮汐根名'}:{})}, remaining:0});if(path.endsWith('/identity/preview')){if(body.candidate_key.endsWith(':tv')&& !multi) await new Promise(resolve=>window.firstPreview=resolve);return wrap({candidate_key:body.candidate_key,fingerprint:body.fingerprint,status:'partial',message:'有些文件需要另核。',rows:files.filter(f=>!body.file_refs || body.file_refs.includes(f.ref)).map((f,i)=>({ref:f.ref,status:f.role==='attachment'?'not_applicable':!f.relative_parts.length?'unavailable':'planned',target_library:'默认媒体库',target_parts:f.role==='attachment'||!f.relative_parts.length?[]:[body.candidate_key.endsWith(':tv')?'剧集':'电影',f.ref[0]+'.mkv'],message:f.role==='attachment'?'附件不参与正片预览。':!f.relative_parts.length?'缺少上层目录。':''}))})}throw Error('unexpected operation: '+path)}};vue.createApp(Page,{api}).mount('#app');</script></body></html>'''.replace('MODULE', module)
+const wrap=x=>({data:{success:true,data:structuredClone(x)}}),api={get:async path=>wrap(path.endsWith('/findings')?audit:object),post:async(path,body)=>{calls.push([path,structuredClone(body)]);if(path.endsWith('/identity/search')){object.candidates=[{...candidates[0],title:'新候选名'}];return wrap(object)}
+if(path.endsWith('/translate')){
+ const requested=body.include_title?['@title',...body.file_refs]:body.file_refs;
+ if(query.has('late'))await new Promise(resolve=>window.firstNameRequest=resolve);
+ if(query.has('retry')&&calls.filter(c=>c[0].endsWith('/translate')).length===1)return wrap({status:'no_translation',message:'还没找到中文名。',done_refs:[],translations:{}});
+ const indexed=query.has('off')?requested:requested.filter(id=>id==='@title');
+ return wrap({status:'translated',message:'请对照片名、年份和类型。',search_terms:Object.fromEntries(requested.map(id=>[id,'Tides'])),done_refs:requested,
+ catalog_names:Object.fromEntries(indexed.map(id=>[id,{title:'潮汐根名',source:'TMDB',media_id:'71',media_type:'tv'}])),
+ translations:Object.fromEntries(requested.filter(id=>!indexed.includes(id)).map(id=>[id,'潮汐示例'])),remaining:0})}
+if(path.endsWith('/identity/preview')){if(body.candidate_key.endsWith(':tv')&& !multi) await new Promise(resolve=>window.firstPreview=resolve);return wrap({candidate_key:body.candidate_key,fingerprint:body.fingerprint,status:'partial',message:'有些文件需要另核。',rows:files.filter(f=>!body.file_refs || body.file_refs.includes(f.ref)).map((f,i)=>({ref:f.ref,status:f.role==='attachment'?'not_applicable':!f.relative_parts.length?'unavailable':'planned',target_library:'默认媒体库',target_parts:f.role==='attachment'||!f.relative_parts.length?[]:[body.candidate_key.endsWith(':tv')?'剧集':'电影',f.ref[0]+'.mkv'],message:f.role==='attachment'?'附件不参与正片预览。':!f.relative_parts.length?'缺少上层目录。':''}))})}throw Error('unexpected operation: '+path)}};vue.createApp(Page,{api}).mount('#app');</script></body></html>'''.replace('MODULE', module)
 
 results = {}
 errors = []
@@ -70,8 +79,8 @@ with sync_playwright() as pw:
     source.get_by_role('button', name='Tides.mkv', exact=True).click()
     expect(target).to_contain_text('电影 / b.mkv')
     expect(target).not_to_contain_text('电影 / a.mkv')
-    source.get_by_role('button', name='翻译这个原文件名').click()
-    expect(source).to_contain_text('AI 译注：潮汐示例')
+    source.get_by_role('button', name='查作品中文名').click()
+    expect(source).to_contain_text('AI 建议 · 潮汐示例')
     expect(source).to_contain_text('Tides.mkv')
     assert page.evaluate("calls.at(-1)[1].file_refs") == ['b'*24]
     assert not any('Tides.mkv' in json.dumps(call, ensure_ascii=False) for call in page.evaluate('calls'))
@@ -89,8 +98,8 @@ with sync_playwright() as pw:
         page.screenshot(path=args.out/'desk-mobile.png')
     page.set_viewport_size({'width':1200,'height':840})
     source.get_by_role('button', name='Tides', exact=True).click()
-    source.get_by_role('button', name='翻译原始标题和文件名').click()
-    expect(source).to_contain_text('「Tides」的 AI 译注：潮汐根名')
+    source.get_by_role('button', name='查作品中文名').click()
+    expect(source).to_contain_text('「Tides」 · TMDB 候选名 · 潮汐根名')
     assert page.evaluate('calls.at(-1)[1].include_title') is True
     source, target = open_case('?multi&off')
     page.get_by_role('combobox').select_option('themoviedb:83:movie')
@@ -99,14 +108,34 @@ with sync_playwright() as pw:
     source.get_by_role('button', name='Tides · 2 项').click()
     expect(target).to_contain_text('电影 / b.mkv')
     assert page.evaluate("calls.at(-1)[1].file_refs") == ['a'*24,'b'*24]
-    source.get_by_role('button', name='翻译原始标题和文件名').click()
-    expect(source).to_contain_text('翻译尚未开启')
-    page.get_by_role('searchbox',name='作品名称或关键词').fill('潮汐')
-    page.get_by_role('button',name='查数据库').click()
+    source.get_by_role('button', name='查作品中文名').click()
+    expect(source).to_contain_text('TMDB 候选名 · 潮汐根名')
+    expect(source).not_to_contain_text('AI 建议')
+    source.get_by_role('button', name='用原名搜索').click()
+    expect(page.get_by_role('searchbox', name='作品名称或关键词')).to_have_value('Tides')
+    expect(source).not_to_contain_text('潮汐根名')
+    expect(source.get_by_role('button', name='查作品中文名')).to_be_enabled()
+    assert page.evaluate("calls.find(c=>c[0].endsWith('/identity/search'))[1].query") == 'Tides'
     expect(page.get_by_role('combobox')).to_have_value('')
     expect(target).not_to_contain_text('电影 / b.mkv')
-    assert page.evaluate("calls.filter(c=>c[0].endsWith('/translate') || c[0].endsWith('/identity/confirm') || c[0].includes('/repair/')).length") == 0
-    results['explicit_scope_and_search'] = 'Mixed titles preview only chosen refs; disabled model makes no request; search clears old preview. No confirm/repair.'
+    assert page.evaluate("calls.filter(c=>c[0].endsWith('/identity/confirm') || c[0].includes('/repair/')).length") == 0
+    results['explicit_scope_and_search'] = 'Mixed titles preview only chosen refs; database lookup with AI off; manual original-title search clears old preview and credits. No confirm/repair.'
+    source, _ = open_case('?retry')
+    source.get_by_role('button', name='查作品中文名').click()
+    expect(source).to_contain_text('还没找到中文名')
+    source.get_by_role('button', name='查作品中文名').click()
+    expect(source).to_contain_text('TMDB 候选名 · 潮汐根名')
+    source, _ = open_case('?late')
+    source.get_by_role('button', name='查作品中文名').click()
+    page.wait_for_function('typeof window.firstNameRequest === "function"')
+    page.get_by_role('searchbox',name='作品名称或关键词').fill('新名字')
+    page.get_by_role('button',name='查数据库').click()
+    expect(page.get_by_role('option',name='新候选名',exact=False)).to_be_attached()
+    page.evaluate('window.firstNameRequest()')
+    page.evaluate('new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))')
+    expect(source).not_to_contain_text('潮汐根名')
+    expect(source.get_by_role('button', name='查作品中文名')).to_be_enabled()
+    results['name_lookup_retry'] = 'Unknown result can retry; a late lookup against older candidates cannot restore old names.'
     assert not errors and not external, (errors, external)
     browser.close()
 if args.out:
