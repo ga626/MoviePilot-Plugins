@@ -50,3 +50,31 @@ def test_older_candidate_list_does_not_supply_names(tmp_path):
     service, fp, refs = seeded(tmp_path, False)
     service.ledger.save_identity('case', 'candidate', 'old-basis', {}, [db_row(1, '旧名')], 'manual_database')
     assert not service.translate_source('case', fp, refs)['catalog_names']
+
+
+def test_release_region_after_year_uses_unique_catalog_name_without_ai(tmp_path):
+    service, _, _ = seeded(tmp_path, True)
+    name = 'Evening.Tide.2022.GER.UHD.Blu-ray.mkv'
+    entry = dict(storage='local', type='file', name=name, path='/fixture/' + name)
+    fp = G.fingerprint([entry])
+    ref = G.stable_id('local', entry['path'])
+    service.ledger.upsert_object(dict(id='tagged', label='fixture', entries=[entry], fingerprint=fp))
+    rows = [db_row(10, '旧版片名', 'Evening Tide', '1997', 'movie'),
+            db_row(20, '新版片名', 'Evening Tide', '2022', 'movie')]
+    service.ledger.save_identity('tagged', 'candidate', fp, {}, rows, 'manual_database')
+    service._translator.translate = lambda _: pytest.fail('unique saved name needs no model')
+    reply = service.translate_source('tagged', fp, [ref])
+    assert reply['search_terms'][ref] == 'Evening Tide'
+    assert reply['catalog_names'][ref]['title'] == '新版片名'
+
+
+@pytest.mark.parametrize(('name', 'expected'), [
+    ('Blue.1900.1998.ITA.GER.1080p.mkv', ('Blue 1900', 1998, False)),
+    ('Quiet.Road.2022.GER.S01E02.1080p.mkv', ('Quiet Road', 2022, True)),
+    ('Evening.Tide.2022.GER.mkv', ('Evening Tide 2022 GER', None, False)),
+    ('The.ITA.Job.2003.1080p.mkv', ('The ITA Job', 2003, False)),
+    ('Evening.Tide.2022.Part.Two.1080p.mkv', ('Evening Tide 2022 Part Two', None, False)),
+    ('Evening.Tide.2098.GER.1080p.mkv', ('Evening Tide 2098 GER', None, False)),
+])
+def test_only_known_release_tags_after_a_plausible_year_are_metadata(name, expected):
+    assert G.source_work_title(name) == expected

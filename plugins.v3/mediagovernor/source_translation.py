@@ -24,6 +24,7 @@ _TTL = 86400
 _UNKNOWN_TTL = 300
 _SEASON = re.compile(r"\b(?:s\d{1,2}(?:\s*e\d{1,4})*|\d{1,2}x\d{1,4}|season\s*\d{1,2})\b", re.I)
 _TECH = re.compile(r"\b(?:(?:480|576|720|1080|2160)[pi]|4k|uhd|blu[ -]?ray|bd(?:rip|remux)|remux|web[ -]?(?:dl|rip)|hdtv|dvd(?:rip)?|[xh]\s*26[45]|hevc|avc|hdr(?:10)?|dv|dovi|ddp?\d*|dts|truehd|aac|atmos|vc[ -]?1|amzn|nf|tmdb|imdb|\btt\d{5,9})\b", re.I)
+_RELEASE_YEAR = re.compile(r"\s+((?:19|20)\d{2})(?P<tags>(?:\s+(?:GER|DEU|ITA|FRA|FRE|ENG|JPN|KOR|SPA|ESP|RUS|MULTI))*)$")
 _PRIVATE = re.compile(r"(?:[\\/:@=<>?|%]|www\.|magnet|passkey|api[._ -]?key|token|password|tracker|(?:\d{1,3}\.){3}\d{1,3}|\b(?:[a-z\d-]+\.)+(?:com|net|org|cn|io|xyz|vip|site|club|top|info|me|tv)\b|[a-z\d]{28,})", re.I)
 _EXT = re.compile(r"\.(?:mkv|mp4|m4v|avi|mov|ts|m2ts|wmv|mpg|mpeg|iso|flv|webm|vob|ass|ssa|srt|sub|vtt|nfo|jpg|jpeg|png|webp)$", re.I)
 _SAFE_ZH = re.compile(r"[\u3400-\u9fffA-Za-z0-9 ·：，、。《》！？（）“”‘’\-]{1,64}\Z")
@@ -60,12 +61,15 @@ def source_work_title(name, *, directory=False):
     # 括号中只保留年份，发布组和数据库编号不送给模型。
     name = re.sub(r"\(((?:19|20)\d{2})\)", r" \1 ", name)
     name = re.sub(r"\[[^\]]*\]|\{[^}]*\}|\([^)]*\)", " ", name)
-    name = _TECH.split(name, maxsplit=1)[0]
+    technical = _TECH.search(name)
+    if technical:
+        name = name[:technical.start()]
     season = _SEASON.search(name)
     title = (name[:season.start()] if season else name).strip(' -')
     year = None
-    release = re.search(r"\s+((?:19|20)\d{2})$", title)
-    if release and int(release[1]) <= date.today().year + 1:
+    release = _RELEASE_YEAR.search(title)
+    # Region/language tags count as metadata only next to a release or episode marker.
+    if release and (not release['tags'] or technical or season) and int(release[1]) <= date.today().year + 1:
         title = title[:release.start()].rstrip(' -')
         year = int(release[1])
     title = ' '.join(title.split())
