@@ -148,7 +148,7 @@ def test_versions_api_and_frontend_contract_are_v5():
     plugin = module.MediaGovernor(); plugin.init_plugin({"enabled": False})
     assert plugin.get_render_mode() == ("vue", f"dist/v{version}/assets")
     assert [row["path"] for row in plugin.get_api()] == ["/audit/start", "/audit/status", "/findings",
-        "/objects/{object_id}", "/objects/{object_id}/disc-probe", "/objects/{object_id}/translate", "/identity/confirm", "/identity/search", "/identity/preview", "/repair/{object_id}"]
+        "/objects/{object_id}", "/objects/{object_id}/disc-probe", "/objects/{object_id}/translate", "/identity/confirm", "/identity/search", "/identity/details", "/identity/preview", "/repair/{object_id}"]
     assert all(row["auth"] == "bear" for row in plugin.get_api())
 
 

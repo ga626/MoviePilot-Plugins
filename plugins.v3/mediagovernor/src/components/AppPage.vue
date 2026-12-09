@@ -2,7 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import ReviewInbox from './ReviewInbox.vue'
 import CandidateDesk from './CandidateDesk.vue'
-import { candidateKey, searchFeedback } from '../lib/candidate-desk.js'
+import { candidateKey, searchFeedback, typeLabel } from '../lib/candidate-desk.js'
 import { version as pluginVersion } from '../../package.json'
 import { shortReason } from '../lib/review-inbox.js'
 import { unwrapMoviePilotResponse } from '../lib/moviepilot-response.js'
@@ -28,8 +28,9 @@ const choosingIdentity = ref(false)
 const pickingScopeNeeded = computed(() => Boolean(selected.value?.digest?.membership_review_required) && !String(selected.value?.source?.object?.group_key || '').startsWith('membership:'))
 const picked = ref(null)
 const detailSearchState = ref('')
-const candidateMapping = computed(() => ({ season: mappingSeason.value === '' ? null : Number(mappingSeason.value), episode_group: mappingGroup.value || null,
-  epformat: mappingFormat.value || mappingOffset.value ? { ...(selected.value?.identity?.epformat || {}), format: mappingFormat.value || null, offset: mappingOffset.value || null } : selected.value?.identity?.epformat || null }))
+const mappingIdentity = computed(() => picked.value || selected.value?.identity)
+const candidateMapping = computed(() => typeLabel(mappingIdentity.value?.media_type) !== '剧集' ? null : ({ season: mappingSeason.value === '' ? null : Number(mappingSeason.value), episode_group: mappingGroup.value || null,
+  epformat: mappingFormat.value || mappingOffset.value ? { ...(mappingIdentity.value?.epformat || {}), format: mappingFormat.value || null, offset: mappingOffset.value || null } : mappingIdentity.value?.epformat || null }))
 const mapLimit = ref(6)
 const mappingIssues = computed(() => (selected.value?.adjudication?.mapping?.per_file || []).filter(row => ['partial','conflict'].includes(row.status)))
 const episodeLabel = ([season, start, end] = []) => `${season == null ? '季未知' : `S${season}`} · ${start == null ? '集未知' : `E${start}${end != null && end !== start ? `–${end}` : ''}`}`
@@ -192,15 +193,12 @@ async function openItem (item, group) {
     mapLimit.value = 6
     selected.value.finding = group === 'history' ? { ...item, current_job: false } : item
     selected.value.reviewGroup = group
-    identityQuery.value = selected.value.digest?.container_hint || ''
+    identityQuery.value = detail.source_search_term || detail.digest?.container_hint || ''
     selectedFileRefs.value = []
     choosingIdentity.value = false
     filePage.value = 0
     cleanupApproved.value = false
-    mappingSeason.value = detail.identity?.season ?? ''
-    mappingGroup.value = detail.identity?.episode_group || ''
-    mappingFormat.value = detail.identity?.epformat?.format || ''
-    mappingOffset.value = detail.identity?.epformat?.offset || ''
+    setMapping(detail.identity)
     await nextTick()
     if (revision === detailRevision) detailDialog.value?.querySelector('.close')?.focus({ preventScroll: true })
   } catch (error) {
@@ -229,6 +227,16 @@ async function probeDisc () {
   }
 }
 
+function setMapping (record) {
+  mappingSeason.value = record?.season ?? ''
+  mappingGroup.value = record?.episode_group || ''
+  mappingFormat.value = record?.epformat?.format || ''
+  mappingOffset.value = record?.epformat?.offset ?? ''
+}
+function selectCandidate (record) {
+  picked.value = record
+  setMapping(record)
+}
 function editIdentity () {
   picked.value = null
   choosingIdentity.value = true
@@ -442,36 +450,40 @@ onBeforeUnmount(() => { window.clearInterval(timer); refreshRevision++; detailRe
 
         <CandidateDesk :key="selected.id" :detail="selected" :picked="picked" :active-identity="identityReady && !choosingIdentity ? selected.identity : null"
           :editable="!identityReady || choosingIdentity" :api-post="post" :busy="busy || previewing" :mapping="candidateMapping" :file-refs="selectedFileRefs"
-          :query="identityQuery" :search-state="detailSearchState" :translation-enabled="status.translate_enabled === true" @update:file-refs="selectedFileRefs=$event" @update:query="identityQuery=$event" @search="searchCandidates" @pick="picked=$event" @edit="editIdentity" />
-        <section v-if="!identityReady || choosingIdentity" class="choice-area save-choice">
-          <h3>采用这个候选</h3>
+          :query="identityQuery" :search-state="detailSearchState" :translation-enabled="status.translate_enabled === true" @update:file-refs="selectedFileRefs=$event" @update:query="identityQuery=$event" @search="searchCandidates" @pick="selectCandidate" @edit="editIdentity" />
+        <section class="choice-area save-choice" aria-label="作品与文件">
+          <h3>作品与文件</h3>
+          <template v-if="!identityReady || choosingIdentity">
           <p v-if="!selected.source?.object?.complete" class="warning">文件清单还没读全，请重新检查后再保存。</p>
-          <details>
-            <summary>季集映射（可选，0 表示特别篇）</summary>
-            <label>固定季度 <input v-model="mappingSeason" type="number" min="0" max="999" placeholder="自动解析" /></label>
+          <details v-if="typeLabel(picked?.media_type) === '剧集'">
+            <summary>调整季数和集数</summary>
+            <label>指定季数（特别篇填 0） <input v-model="mappingSeason" type="number" min="0" max="999" placeholder="自动解析" /></label>
             <label>官方剧集组 ID <input v-model="mappingGroup" maxlength="200" /></label>
             <label>官方集数识别格式 <input v-model="mappingFormat" maxlength="200" /></label>
             <label>集数偏移 <input v-model="mappingOffset" maxlength="30" /></label>
-            <p class="notice">只在默认季集不适用时填写；确认后会同作品身份一起保存，并用于官方预览和执行。</p>
+            <p class="notice">预览中的季集有误时可以调整。保存后，MoviePilot 将使用这些设置。</p>
           </details>
-          <p v-if="selected.digest?.episode_mapping_review" class="warning">部分裸集号依据同容器共同标题归纳，仅用于搜索；执行集号仍须检查官方预览，必要时设置映射。</p>
-          <p>所选作品：{{ picked ? (picked.title || picked.original_title) : '尚未选择候选' }} · {{ selectedFileRefs.length ? `所选 ${selectedFileRefs.length} 个文件` : pickingScopeNeeded ? '请先选适用文件' : '当前作品' }}。只保存作品身份和季集设置，不整理文件。</p>
+          <p v-if="selected.digest?.episode_mapping_review" class="warning">有些文件只写了集数，请对照右侧预览中的季数。</p>
+          <p>所选作品：{{ picked ? (picked.title || picked.original_title) : '尚未选择候选' }} · {{ selectedFileRefs.length ? `所选 ${selectedFileRefs.length} 个文件` : pickingScopeNeeded ? '请先选适用文件' : '当前作品' }}。保存只记录这次选择。</p>
           <button class="primary" :disabled="!picked || busy || !selected.source?.object?.complete || (pickingScopeNeeded && !selectedFileRefs.length)" @click="confirmIdentity(picked)">保存所选身份</button>
-        </section>
-        <section v-if="identityReady && !choosingIdentity" class="choice-area">
-          <h3>已采用的作品</h3>
-          <p>{{ selected.identity.title || selected.identity.original_title }} · {{ selected.identity.year || '年份未知' }} · {{ selected.identity.media_type }} · {{ selected.identity.media_source }}/{{ selected.identity.media_id }}</p>
-          <button v-if="!selected.relations?.disc_status && !selected.source?.object?.disc_title" class="secondary" :disabled="busy || previewing || !selected.source?.object?.complete" @click="previewRepair">{{ previewing ? '正在后台生成只读预览…' : '重新读取并生成修复预览' }}</button>
+          </template>
+          <template v-else>
+            <p>{{ selected.identity_state === 'confirmed' ? '你已确认这部作品。' : '文件信息与数据库中的作品相符。' }}</p>
+            <div class="review-actions">
+              <button class="secondary" :disabled="busy || previewing" @click="editIdentity">重新选择作品</button>
+              <button v-if="!selected.relations?.disc_status && !selected.source?.object?.disc_title" class="secondary" :disabled="busy || previewing || !selected.source?.object?.complete" @click="previewRepair">{{ previewing ? '正在比较文件…' : '查看可修复的文件' }}</button>
+            </div>
+          </template>
         </section>
 
-        <details class="evidence previous"><summary>上次检查的依据</summary>
+        <details class="evidence previous"><summary>查看检查记录</summary>
         <div class="facts">
           <div><span>文件读取</span><b>{{ selected.source?.object?.complete ? '完整' : '未完整' }}</b></div>
           <div><span>作品身份</span><b>{{ selected.identity_state === 'confirmed' ? '你已确认' : selected.identity_state === 'verified' ? '自动核验通过' : '尚未确定' }}</b></div>
-          <div><span>预期归档位置</span><b>{{ selected.relations?.stale ? '需重新核对' : selected.relations?.leaf_counts ? `${selected.relations.leaf_counts.same} 项同一文件` : layerLabel(selected.adjudication?.physical?.status) }}</b></div>
+          <div><span>媒体库位置</span><b>{{ selected.relations?.stale ? '需重新核对' : selected.relations?.leaf_counts ? `${selected.relations.leaf_counts.same} 项同一文件` : layerLabel(selected.adjudication?.physical?.status) }}</b></div>
         </div>
 
-        <p v-if="selected.relations?.stale" class="warning">关系记录需要重新核验，本轮尚不能据此确认文件关联。</p>
+        <p v-if="selected.relations?.stale" class="warning">上次记录的位置还需要重新检查。</p>
         <p v-if="selected.adjudication?.stale || selected.finding?.current_job === false" class="warning">这是以前的记录，尚未在本轮证实。</p>
         <section v-if="selected.adjudication?.physical?.coverage?.source_video_count != null && !selected.relations?.disc_status" aria-label="源与预期位置"><h3>归档位置对照</h3>
           <div class="trail"><div>下载源<b>{{ selected.adjudication.physical.coverage.source_video_count }} 个视频</b></div><svg aria-hidden="true" viewBox="0 0 32 16"><path d="M1 8h28m-7-6 7 6-7 6"/></svg><div>官方预期入口<b>{{ selected.adjudication.physical.expected_associated ?? '—' }} 对关联 · {{ selected.adjudication.physical.expected_missing ?? '—' }} 对缺失</b></div></div>
@@ -494,26 +506,28 @@ onBeforeUnmount(() => { window.clearInterval(timer); refreshRevision++; detailRe
             <p class="notice">查询次数 {{ discReceipt.strict_read_attempts }}；目标读取 {{ discReceipt.timing_ms?.target ?? '—' }} ms，源读取 {{ discReceipt.timing_ms?.source ?? '—' }} ms。仅代表单个文件和保存的预览，不证明独立硬链接。</p>
           </div>
         </section>
-        <details class="evidence"><summary>更多核对细节</summary><p>{{ selected.title }} · {{ provenanceLabel }}</p>
+        <details class="evidence"><summary>查看详细记录</summary><p>{{ selected.title }} · {{ provenanceLabel }}</p>
         <p v-for="fact in selected.finding?.findings || [selected.finding]" :key="fact?.id || fact?.reason" class="notice">{{ fact?.reason }}</p>
         <section v-if="selected.adjudication?.schema_version" aria-label="独立证据状态">
-          <h3>各层事实分别保留</h3>
-          <p class="notice">身份：{{ layerLabel(selected.adjudication.identity?.decision) }}；季集：{{ layerLabel(selected.adjudication.mapping?.status) }}；物理关系：{{ layerLabel(selected.adjudication.physical?.status) }}；当前策略：{{ layerLabel(selected.adjudication.policy?.status) }}。</p>
-          <p v-if="selected.adjudication.stale" class="warning">这份分层记录的版本或源范围已经变化，需要重新核验，不能当作当前结论。</p>
-          <p v-for="candidate in selected.supported_candidates || []" :key="candidate.key" class="notice">已有证据支持：{{ candidate.identity?.title || candidate.key }}。支持结果不会因其他层未知而消失，也不等于已经允许修复。</p>
-          <p v-if="selected.adjudication.identity?.unknown_competitors?.length" class="warning">仍有 {{ selected.adjudication.identity.unknown_competitors.length }} 个相关未知竞争候选；已支持身份保留，暂不自动选中。</p>
-          <p v-if="selected.adjudication.identity?.coverage?.details_pending" class="warning">候选详情尚有 {{ selected.adjudication.identity.coverage.details_pending }} 项未查完；这不是没有匹配。</p>
-          <p class="notice">已证实同对象 {{ selected.adjudication.physical?.same_object_pairs || 0 }} 对，其中独立硬链接已核 {{ selected.adjudication.physical?.verified_pairs || 0 }} 对。公开接口不能区分软链接或路径别名时，不扩大结论。</p>
-          <p class="notice">预期位置已关联 {{ selected.adjudication.physical?.expected_associated || 0 }} 项，明确缺失 {{ selected.adjudication.physical?.expected_missing || 0 }} 项，另处已关联 {{ selected.adjudication.physical?.other_associated || 0 }} 对。目标缺失不代表全库没有整理。</p>
-          <p v-if="selected.adjudication.mapping?.per_file?.length" class="notice">逐文件季集：已核 {{ mappingCounts(selected.adjudication.mapping).complete }} 项，冲突 {{ mappingCounts(selected.adjudication.mapping).conflict }} 项，待查 {{ mappingCounts(selected.adjudication.mapping).pending }} 项，不适用 {{ mappingCounts(selected.adjudication.mapping).notApplicable }} 项。一项冲突不撤回其他文件的结果。</p>
+          <h3>上次检查了哪些项目</h3>
+          <dl class="check-list">
+            <div><dt>作品</dt><dd>{{ layerLabel(selected.adjudication.identity?.decision) }}</dd></div>
+            <div><dt>季集</dt><dd>{{ layerLabel(selected.adjudication.mapping?.status) }}</dd></div>
+            <div><dt>文件关联</dt><dd>{{ layerLabel(selected.adjudication.physical?.status) }}</dd></div>
+            <div><dt>整理规则</dt><dd>{{ layerLabel(selected.adjudication.policy?.status) }}</dd></div>
+          </dl>
+          <p v-for="candidate in selected.supported_candidates || []" :key="candidate.key" class="notice">与文件信息相符的作品：{{ candidate.identity?.title || '未记录名称' }}</p>
+          <p v-if="selected.adjudication.identity?.unknown_competitors?.length" class="notice">还有 {{ selected.adjudication.identity.unknown_competitors.length }} 部作品可能匹配。</p>
+          <p v-if="selected.adjudication.identity?.coverage?.details_pending" class="notice">还有 {{ selected.adjudication.identity.coverage.details_pending }} 部候选的资料没有查全。</p>
+          <p v-if="selected.adjudication.mapping?.per_file?.length" class="notice">季集相符 {{ mappingCounts(selected.adjudication.mapping).complete }} 项，冲突 {{ mappingCounts(selected.adjudication.mapping).conflict }} 项，待查 {{ mappingCounts(selected.adjudication.mapping).pending }} 项。</p>
           <details v-if="placementByRef.size">
-            <summary>逐文件归档核对（{{ placementByRef.size }} 项）</summary>
+            <summary>各文件的整理位置（{{ placementByRef.size }} 项）</summary>
             <p v-for="file in visibleFiles.filter(row => placementByRef.has(row.ref))" :key="file.ref">
               {{ file.name }}：{{ placementLabels[placementByRef.get(file.ref).status] }}；另有关联 {{ placementByRef.get(file.ref).other_associated }} 个
             </p>
             <div v-if="selected.files.length > 100"><button class="secondary" :disabled="filePage === 0" @click="filePage--">上一页</button> 第 {{ filePage + 1 }} 页 <button class="secondary" :disabled="(filePage + 1) * 100 >= selected.files.length" @click="filePage++">下一页</button></div>
           </details>
-          <p v-if="selected.query_extraction?.status !== 'not_requested'" class="notice">AI 搜索词提取：{{ ({ queries: '已提取搜索词，不代表数据库验证通过', empty: '无可提取线索', unsupported: '公开能力不支持', timeout: '已超时', error: '调用错误', format_error: '输出格式或片段不合规', authentication_error: '密钥认证失败', permission_error: '没有访问权限', rate_limited: '服务商限流', request_rejected: '协议或参数被拒绝', endpoint_or_model_unavailable: '接口或模型不存在', network_error: '网络连接失败', budget_deferred: '本轮预算用完，尚未尝试' })[selected.query_extraction?.status] || '尚未请求' }}。模型只提供搜索线索，不决定身份。</p>
+          <p v-if="selected.query_extraction?.status && selected.query_extraction.status !== 'not_requested'" class="notice">AI 搜索词提取：{{ ({ queries: '已提取搜索词，不代表数据库验证通过', empty: '无可提取线索', unsupported: '公开能力不支持', timeout: '已超时', error: '调用错误', format_error: '输出格式或片段不合规', authentication_error: '密钥认证失败', permission_error: '没有访问权限', rate_limited: '服务商限流', request_rejected: '协议或参数被拒绝', endpoint_or_model_unavailable: '接口或模型不存在', network_error: '网络连接失败', budget_deferred: '本轮预算用完，尚未尝试' })[selected.query_extraction?.status] || '尚未请求' }}。模型只提供搜索线索，不决定身份。</p>
         </section>
         <p v-if="selected.identity_state === 'verified'" class="notice">数据库核验时间：{{ selected.identity_audit?.checked_at || '未知' }}。缓存绑定当前源指纹与核验策略，最长复用 24 小时；文件变化或核验失效后会重新检查。</p>
         <p v-if="selected.registration && !selected.registration.stale" class="notice">
@@ -524,10 +538,11 @@ onBeforeUnmount(() => { window.clearInterval(timer); refreshRevision++; detailRe
           <template v-if="selected.registration.task_membership === 'members_observed'">本对象正片的任务成员路径与大小已对应；不代表整个下载任务完整或身份正确。</template>
           <template v-else>下载任务的完整文件归属未核验（已对应 {{ selected.registration.task_members?.length || 0 }} 个正片）。</template>
         </p>
-        <p v-if="selected.digest?.episode_mapping_review" class="warning">作品身份与季集映射分开核验：存在推断集号，官方预览映射状态为 {{ selected.preview?.mapping?.status || '尚未核对' }}；身份通过不代表集号已通过。</p>
         <details v-if="selected.identity_audit?.detail_comparisons?.length">
-          <summary>数据库详情字段核对（不含原始详情）</summary>
-          <p v-for="(receipt, index) in selected.identity_audit.detail_comparisons" :key="index" class="notice">{{ receipt.requested_key || '请求身份缺失' }} → {{ receipt.returned_key || '详情身份缺失' }}：{{ Object.entries(receipt.fields).map(([key, value]) => `${key}=${value}`).join('；') }}</p>
+          <summary>数据库条目核对</summary>
+          <ul><li v-for="(receipt, index) in selected.identity_audit.detail_comparisons" :key="index">
+            {{ receipt.requested_key || '无条目编号' }} · {{ receipt.requested_key && receipt.requested_key === receipt.returned_key ? '返回了所查的条目' : '未能核实同一条目' }}
+          </li></ul>
         </details>
         <p v-if="selected.relations?.coverage?.unsupported_source_count" class="warning">{{ selected.relations.coverage.unsupported_source_count }} 个原盘或目录未进入逐文件配对；当前合同不支持其物理关系，不会算成正常或整理失败。</p>
         <p v-if="selected.relations?.disc_status === 'checked'" class="notice">原盘按官方预期目录核对 {{ selected.relations.coverage.disc_leaf_count }} 个结构文件；不代表播放或独立硬链接类型通过，不提供原盘修复。</p>
@@ -555,6 +570,9 @@ onBeforeUnmount(() => { window.clearInterval(timer); refreshRevision++; detailRe
 </template>
 
 <style scoped>
+.review-actions{display:flex;flex-wrap:wrap;gap:.6rem}
+.check-list{display:grid;gap:.4rem}.check-list div{display:grid;grid-template-columns:5em minmax(0,1fr);gap:.6rem}.check-list dt{color:var(--muted)}.check-list dd{margin:0}
+
 .trail{display:flex;gap:1rem;align-items:center;flex-wrap:wrap}.trail div{display:grid;gap:.2rem;color:var(--muted)}.trail svg{width:2rem;stroke:var(--primary);fill:none;stroke-width:2}.map-table{width:100%;border-collapse:collapse;text-align:start}.map-table th,.map-table td{padding:.45rem;text-align:start;border-bottom:1px solid var(--line)}.candidate-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,180px),1fr));gap:.6rem}.candidate[aria-pressed=true]::after{content:'已选';color:var(--primary);font-weight:700}summary:focus-visible,button:focus-visible{outline:2px solid var(--primary);outline-offset:1px}.governor-shell .bar i{transition:none}
 .evidence{margin:1rem 0}.evidence summary,summary{cursor:pointer}.leaf-strip{display:flex;flex-wrap:wrap;gap:1.2rem;padding:.8rem 0}.leaf-strip dt{color:var(--muted);font-size:.85rem}.leaf-strip dd{margin:0;font-size:1.4rem;font-variant-numeric:tabular-nums}.candidate[aria-pressed=true]{border-color:var(--primary);background:var(--primary-soft)}
 .choice-area input[type=search]{max-width:100%;padding:8px;margin:8px;border:1px solid var(--line);border-radius:8px;color:var(--ink);background:var(--paper)}.choice-area fieldset{border:1px solid var(--line);margin-top:12px}.choice-area fieldset label{display:block;overflow-wrap:anywhere;margin:6px 0}

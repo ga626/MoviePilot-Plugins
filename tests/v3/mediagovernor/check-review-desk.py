@@ -18,10 +18,13 @@ fixture = '''<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta
 import * as vue from '/vue.mjs';import{init,get}from'MODULE';init({vue:{[vue.version]:{get:()=>()=>vue}}});const Page=(await get('./Page'))();window.calls=[];
 const query=new URLSearchParams(location.search),multi=query.has('multi'), ids=['a'.repeat(24),'b'.repeat(24),'c'.repeat(24),'d'.repeat(24)];
 const candidates=[{title:'潮汐',original_title:'Tides',aliases:['海潮'],year:'2022',media_source:'themoviedb',media_type:'tv',media_id:'71'},{title:'潮汐',original_title:'Tides',year:'2010',media_source:'themoviedb',media_type:'movie',media_id:'83'}];
-const files=ids.map((ref,i)=>({ref,name:i===2?'Cover.jpg':i===3?'Loose.mkv':'Tides.mkv',kind:'file',role:i===2?'attachment':'video',relative_parts:i===3?[]:[i===0?'Season 1':'Season 2',i===2?'Cover.jpg':'Tides.mkv']}));
-const object={ id:'desk-test',fingerprint:'fixture:current',title:'Tides.1080p.TEST', source_root_name:'Tides',digest:{container_hint:'Tides', membership_review_required:multi}, source:{object:{complete:true}}, files,candidates, file_groups:[{hint:'Tides',count:2,refs:ids.slice(0,2)}],identity_state:'candidate',identity:{} };
+const files=ids.map((ref,i)=>({ref,name:i===2?'Cover.jpg':i===3?'Loose.mkv':'Tides.mkv',kind:'file',search_term:i<2?'Tides':'',role:i===2?'attachment':'video',relative_parts:i===3?[]:[i===0?'Season 1':'Season 2',i===2?'Cover.jpg':'Tides.mkv']}));
+const object={ id:'desk-test',fingerprint:'fixture:current',title:'Tides.1080p.TEST', source_root_name:'Tides',source_search_term:'Tides',digest:{container_hint:'Tides', membership_review_required:multi}, source:{object:{complete:!query.has('incomplete')}}, files,candidates:query.has('empty')?[]:candidates, file_groups:[{hint:'Tides',count:2,refs:ids.slice(0,2)}],identity_state:query.has('confirmed')?'confirmed':query.has('verified')?'verified':'candidate',identity:query.has('confirmed')||query.has('verified')?candidates[1]:{} };
 const audit={status:{job:{status:'completed',id:'audit',total:1,done:1},read_only:true,translate_enabled:!query.has('off')},problems:[],errors:[],confirmations:[{id:'f',object_id:'desk-test',title:'潮汐 · 合成样本',kind:'identity_confirmation',current_job:true,audit_reason:'database_ambiguous'}]};
 const wrap=x=>({data:{success:true,data:structuredClone(x)}}),api={get:async path=>wrap(path.endsWith('/findings')?audit:object),post:async(path,body)=>{calls.push([path,structuredClone(body)]);if(path.endsWith('/identity/search')){object.candidates=[{...candidates[0],title:'新候选名'}];return wrap(object)}
+if(path.endsWith('/identity/details')){
+ const record=candidates.find(row=>row.media_id===body.candidate_key.split(':')[1]);
+ return wrap({fingerprint:body.fingerprint,candidate_key:body.candidate_key,record:{...record,directors:['林导演'],release_date:'2010-09-02',overview:'两个同名作品中的电影版。'}})}
 if(path.endsWith('/translate')){
  const requested=body.include_title?['@title',...body.file_refs]:body.file_refs;
  if(query.has('late'))await new Promise(resolve=>window.firstNameRequest=resolve);
@@ -67,9 +70,21 @@ with sync_playwright() as pw:
     expect(target).to_contain_text('先在上方选择作品')
     assert page.evaluate('window.calls.length') == 0
     page.get_by_role('combobox').select_option('themoviedb:71:tv')
+    page.get_by_text('调整季数和集数', exact=True).click()
+    page.get_by_role('spinbutton').fill('3')
     page.wait_for_function('typeof window.firstPreview === "function"')
+    assert page.evaluate("calls.filter(c => c[0].endsWith('/identity/preview')).at(-1)[1].mapping.season") == 3
     page.get_by_role('combobox').select_option('themoviedb:83:movie')
     expect(target).to_contain_text('默认媒体库 / 电影 / a.mkv')
+    assert page.evaluate("calls.filter(c => c[0].endsWith('/identity/preview')).at(-1)[1].mapping") is None
+    chooser = page.get_by_role('region', name='候选作品', exact=True)
+    expect(chooser.get_by_role('option', name='潮汐 / Tides · 2010 · 电影 · TMDB', exact=True)).to_be_attached()
+    assert not page.evaluate("calls.some(c => c[0].endsWith('/identity/details'))")
+    chooser.get_by_role('button', name='查平台详情').click()
+    expect(chooser).to_contain_text('两个同名作品中的电影版。')
+    expect(chooser).to_contain_text('林导演')
+    expect(chooser).to_contain_text('2010-09-02')
+    assert page.evaluate("calls.filter(c => c[0].endsWith('/identity/details')).length") == 1
     page.evaluate('window.firstPreview()')
     expect(target).not_to_contain_text('剧集 / a.mkv')
     expect(target).to_contain_text('附件不参与正片预览')
@@ -79,8 +94,17 @@ with sync_playwright() as pw:
     source.get_by_role('button', name='Tides.mkv', exact=True).click()
     expect(target).to_contain_text('电影 / b.mkv')
     expect(target).not_to_contain_text('电影 / a.mkv')
+    file_list = source.get_by_role('list', name='当前文件夹')
+    before_tree = file_list.inner_text()
+    expect(chooser.get_by_role('button', name='用原名搜索')).to_be_visible()
     source.get_by_role('button', name='查作品中文名').click()
-    expect(source).to_contain_text('AI 建议 · 潮汐示例')
+    caption = source.locator('.source-caption')
+    expect(caption).to_contain_text('潮汐示例')
+    expect(caption).to_contain_text('AI 建议')
+    assert file_list.inner_text() == before_tree
+    assert source.get_by_role('button', name='查作品中文名').bounding_box()['y'] < caption.bounding_box()['y']
+    expect(caption.locator('p').first).to_contain_text('潮汐示例')
+    expect(caption.locator('p').nth(1)).to_have_text('Tides.mkv')
     expect(source).to_contain_text('Tides.mkv')
     assert page.evaluate("calls.at(-1)[1].file_refs") == ['b'*24]
     assert not any('Tides.mkv' in json.dumps(call, ensure_ascii=False) for call in page.evaluate('calls'))
@@ -99,7 +123,9 @@ with sync_playwright() as pw:
     page.set_viewport_size({'width':1200,'height':840})
     source.get_by_role('button', name='Tides', exact=True).click()
     source.get_by_role('button', name='查作品中文名').click()
-    expect(source).to_contain_text('「Tides」 · TMDB 候选名 · 潮汐根名')
+    expect(source.locator('.translated-title')).to_contain_text('潮汐根名')
+    expect(source.locator('.translated-title')).to_contain_text('TMDB')
+    assert page.evaluate('calls.at(-1)[1].file_refs') == []
     assert page.evaluate('calls.at(-1)[1].include_title') is True
     source, target = open_case('?multi&off')
     page.get_by_role('combobox').select_option('themoviedb:83:movie')
@@ -109,9 +135,11 @@ with sync_playwright() as pw:
     expect(target).to_contain_text('电影 / b.mkv')
     assert page.evaluate("calls.at(-1)[1].file_refs") == ['a'*24,'b'*24]
     source.get_by_role('button', name='查作品中文名').click()
-    expect(source).to_contain_text('TMDB 候选名 · 潮汐根名')
+    expect(source.locator('.translated-title')).to_contain_text('潮汐根名')
+    expect(source.locator('.translated-title')).to_contain_text('TMDB')
     expect(source).not_to_contain_text('AI 建议')
-    source.get_by_role('button', name='用原名搜索').click()
+    expect(source.get_by_role('button', name='用原名搜索')).to_have_count(0)
+    page.get_by_role('region', name='候选作品', exact=True).get_by_role('button', name='用原名搜索').click()
     expect(page.get_by_role('searchbox', name='作品名称或关键词')).to_have_value('Tides')
     expect(source).not_to_contain_text('潮汐根名')
     expect(source.get_by_role('button', name='查作品中文名')).to_be_enabled()
@@ -124,7 +152,7 @@ with sync_playwright() as pw:
     source.get_by_role('button', name='查作品中文名').click()
     expect(source).to_contain_text('还没找到中文名')
     source.get_by_role('button', name='查作品中文名').click()
-    expect(source).to_contain_text('TMDB 候选名 · 潮汐根名')
+    expect(source.locator('.translated-title')).to_contain_text('潮汐根名')
     source, _ = open_case('?late')
     source.get_by_role('button', name='查作品中文名').click()
     page.wait_for_function('typeof window.firstNameRequest === "function"')
@@ -136,6 +164,33 @@ with sync_playwright() as pw:
     expect(source).not_to_contain_text('潮汐根名')
     expect(source.get_by_role('button', name='查作品中文名')).to_be_enabled()
     results['name_lookup_retry'] = 'Unknown result can retry; a late lookup against older candidates cannot restore old names.'
+    for state in ('confirmed', 'verified', 'empty', 'incomplete'):
+        source, target = open_case('?' + state)
+        chooser = page.get_by_role('region', name='候选作品', exact=True)
+        expect(chooser.get_by_role('heading', name='选择候选作品')).to_be_visible()
+        expect(chooser.get_by_role('searchbox')).to_be_visible()
+        expect(chooser.get_by_role('combobox')).to_be_visible()
+        expect(source).to_be_visible()
+        expect(target).to_be_visible()
+        expect(page.get_by_role('region', name='作品与文件', exact=True)).to_be_visible()
+        assert not page.get_by_text('查看检查记录', exact=True).evaluate('e => e.parentElement.open')
+        if state in ('confirmed', 'verified'):
+            expect(chooser).to_contain_text('当前已采用')
+            expect(page.get_by_role('button', name='查看可修复的文件')).to_be_visible()
+            expect(chooser.get_by_role('combobox')).to_have_value('themoviedb:83:movie')
+            chooser.get_by_role('combobox').select_option('themoviedb:71:tv')
+            expect(page.get_by_role('button', name='保存所选身份')).to_be_visible()
+        elif state == 'empty':
+            expect(chooser.get_by_role('combobox')).to_be_disabled()
+            chooser.get_by_role('button', name='用原名搜索').click()
+            expect(chooser.get_by_role('option', name='新候选名', exact=False)).to_be_attached()
+            assert not page.evaluate("calls.some(c => c[0].endsWith('/translate'))")
+        else:
+            chooser.get_by_role('combobox').select_option('themoviedb:83:movie')
+            expect(target).to_contain_text('文件清单还没读全')
+            expect(page.get_by_role('button', name='保存所选身份')).to_be_disabled()
+        assert not page.evaluate("calls.some(c => c[0].endsWith('/identity/confirm') || c[0].includes('/repair/'))")
+    results['review_states'] = 'Confirmed, verified, empty and incomplete objects keep the same regions and restrict actions to the current state.'
     assert not errors and not external, (errors, external)
     browser.close()
 if args.out:

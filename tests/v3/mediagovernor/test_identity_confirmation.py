@@ -188,7 +188,7 @@ def test_search_limits_describe_this_query_without_adopting_a_title(tmp_path):
     service = G.GovernorService(tmp_path / "state", adapter)
     run_scan(service, inv)
     choices = [G.identity_from_media({"id": str(i), "media_source": "themoviedb", "type": "movie", "title": "同名",
-        "overview": "a synopsis " * 80}) for i in range(15)]
+        "overview": "a synopsis " * 80}) for i in range(1, 16)]
     adapter.search = lambda query: choices + [choices[0]] if query == "同名" else []
     found = service.search_candidates(obj["id"], "同名")
     assert found["search_result"] == {"matched": 15, "shown_current": 12, "limit": 12}

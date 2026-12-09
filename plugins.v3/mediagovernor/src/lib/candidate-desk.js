@@ -4,21 +4,37 @@ export function candidateKey (candidate) {
   const source = ['tmdb', 'the_movie_db'].includes(rawSource) ? 'themoviedb' : rawSource
   const id = String(candidate?.media_id ?? '').trim()
   const type = ({ movie: 'movie', '电影': 'movie', tv: 'tv', '电视剧': 'tv', '电视': 'tv' })[String(candidate?.media_type || candidate?.type || '').toLowerCase()] || 'unknown'
-  return source && id ? `${source}:${id}:${type}` : ''
+  return source && id && id !== '0' ? `${source}:${id}:${type}` : ''
 }
-export const typeLabel = type => ({ movie: '电影', tv: '剧集', '电影': '电影', '电视剧': '剧集' })[type] || '类型未知'
+export const typeLabel = type => ({ movie: '电影', tv: '剧集', '电影': '电影', '电视剧': '剧集', '电视': '剧集' })[String(type || '').toLowerCase()] || '类型未知'
 export const candidateTitle = c => c?.title || c?.original_title || '未提供名称'
-export function optionLabel (c) { return `${candidateTitle(c)} · ${c.year || '年份未知'} · ${typeLabel(c.media_type)} · #${c.media_id}` }
+export function catalogLabel (c) {
+  const source = String(c?.media_source || '')
+  return ({ themoviedb: 'TMDB', tmdb: 'TMDB', the_movie_db: 'TMDB', douban: '豆瓣', bangumi: 'Bangumi', imdb: 'IMDb' })[source.toLowerCase()] || source || '来源未记录'
+}
+export function optionLabel (c) {
+  const names = [candidateTitle(c), c.original_title].filter((v, i, all) => v && all.indexOf(v) === i)
+  return [names.join(' / '), c.year || '年份未知', typeLabel(c.media_type), catalogLabel(c)].join(' · ')
+}
+export function candidateOptions (rows) {
+  const labels = rows.map(optionLabel)
+  return rows.map((c, i) => ({
+    key: candidateKey(c),
+    label: labels.indexOf(labels[i]) === labels.lastIndexOf(labels[i]) ? labels[i] : `${labels[i]}（条目 ${c.media_id}）`
+  }))
+}
 export function candidateList (rows, active) {
   const entries = [...(active ? [active] : []), ...(Array.isArray(rows) ? rows : [])]
   return [...new Map(entries.filter(c => candidateKey(c)).map(c => [candidateKey(c), c])).values()]
 }
 export function candidateFacts (c) {
   if (!c) return []
-  const names = [...new Set((Array.isArray(c.aliases) ? c.aliases : []).filter(s => typeof s === 'string' && s && s !== c.title && s !== c.original_title))]
+  const aliases = (Array.isArray(c.aliases) ? c.aliases : []).filter(s => typeof s === 'string' && s && s !== c.title && s !== c.original_title)
   const genres = (Array.isArray(c.genres) ? c.genres : []).map(v => typeof v === 'string' ? v : v?.name).filter(v => typeof v === 'string' && !/^\d+$/.test(v))
-  const sources = { themoviedb: 'TMDB', tmdb: 'TMDB', the_movie_db: 'TMDB', douban: '豆瓣' }
-  return [['原名', c.original_title], ['别名', names.slice(0, 4).join('、')], ['类别', [c.category, ...genres].filter(Boolean).join(' · ')], ['数据库', `${sources[String(c.media_source).toLowerCase()] || c.media_source} #${c.media_id}`], ['简介', typeof c.overview === 'string' ? c.overview.slice(0,320) : '']].filter(([, v]) => v)
+  const premiere = typeLabel(c.media_type) === '剧集' ? ['首播', c.first_air_date] : ['上映', c.release_date]
+  const directors = Array.isArray(c.directors) ? c.directors.filter(v => typeof v === 'string').join('、') : ''
+  return [['原名', c.original_title !== c.title && c.original_title], ['别名', [...new Set(aliases)].slice(0, 4).join('、')],
+    premiere, ['导演', directors], ['题材', [...new Set(genres)].join('、')], ['简介', c.overview]].filter(([, value]) => typeof value === 'string' && value.trim())
 }
 
 export function inventoryTree (files) {
@@ -55,7 +71,7 @@ export function sourceFiles (rows) {
     const relative = pathParts(row.relative_parts)
     const fallback = String(row.name || '').split(/[\\/]/).filter(Boolean).pop()
     const name = relative.at(-1) || fallback || '未记录文件名'
-    return { ref: row.ref, parts: relative.length ? relative : [name], located: Boolean(relative.length), name, directory: row.kind === 'dir', role: row.role }
+    return { ref: row.ref, parts: relative.length ? relative : [name], located: Boolean(relative.length), name, searchTerm: row.search_term || '', directory: row.kind === 'dir', role: row.role }
   })
 }
 export function scopeFiles (files, directory, focusedRef) {
@@ -71,29 +87,21 @@ export function searchFeedback (result) {
 }
 
 
-// Prioritize untouched refs across pages. Unanswered refs stay eligible.
-export function pendingNameRefs (files, done, attempted) {
-  return files.map(file => file.ref).filter(ref => !done.has(ref))
-    .sort((a, b) => (attempted.get(a) || 0) - (attempted.get(b) || 0))
-}
-
-export function applyNameReceipt (receipt, requested) {
-  const known = new Set(requested), display = {}, queries = {}
-  const done = new Set((Array.isArray(receipt?.done_refs) ? receipt.done_refs : []).filter(id => known.has(id)))
-  const ambiguous = new Set(Array.isArray(receipt?.ambiguous_refs) ? receipt.ambiguous_refs : [])
-  for (const id of known) {
-    const record = receipt?.catalog_names?.[id]
-    const suggestion = receipt?.translations?.[id]
-    const term = receipt?.search_terms?.[id]
-    if (typeof term === 'string' && term.trim()) queries[id] = term
-    if (typeof record?.title === 'string' && record.title) {
-      display[id] = `${record.source || '数据库'} 候选名 · ${record.title}`
-    } else if (ambiguous.has(id)) {
-      display[id] = '有同名候选，请比较年份和类型。'
-    } else if (typeof suggestion === 'string' && suggestion) {
-      display[id] = `AI 建议 · ${suggestion}`
-    }
-    if (display[id]) done.add(id)
+export function nameReceipt (receipt, ref) {
+  const record = receipt?.catalog_names?.[ref]
+  const suggestion = receipt?.translations?.[ref]
+  let name = '', source = '', note = ''
+  if (typeof record?.title === 'string' && record.title) {
+    name = record.title
+    source = record.source || '作品数据库'
+  } else if (receipt?.ambiguous_refs?.includes(ref)) {
+    note = '有同名作品，请在上方比较年份和类型。'
+  } else if (typeof suggestion === 'string' && suggestion) {
+    name = suggestion
+    source = 'AI 建议'
+  } else {
+    note = receipt?.message || '暂时没有找到中文名，可以用原名查数据库。'
   }
-  return { display, queries, done }
+  return { name, source, note, query: receipt?.search_terms?.[ref] || '',
+    done: Boolean(name || receipt?.done_refs?.includes(ref) || receipt?.ambiguous_refs?.includes(ref)) }
 }
