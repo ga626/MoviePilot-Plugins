@@ -64,7 +64,9 @@ def verify(repository: Path, package: Path, ref: str = "HEAD") -> dict:
     service = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "GovernorService")
     constructor = next(node for node in service.body if isinstance(node, ast.FunctionDef) and node.name == "__init__")
     defaults = {arg.arg: ast.literal_eval(value) for arg, value in zip(constructor.args.kwonlyargs, constructor.args.kw_defaults) if value is not None}
-    if defaults.get("read_only") is not True or defaults.get("ai_enabled") is not False:
+    needs_translation_switch = "mediagovernor/source_translation.py" in files
+    if (defaults.get("read_only") is not True or defaults.get("ai_enabled") is not False
+            or (needs_translation_switch and defaults.get("translate_enabled") is not False)):
         raise ValueError("候选安全默认值不符合只读验收")
     return {
         "source_commit": sha,
@@ -76,6 +78,7 @@ def verify(repository: Path, package: Path, ref: str = "HEAD") -> dict:
         "remote_entry_sha256": hashlib.sha256(files[entry_name]).hexdigest(),
         "default_read_only": defaults["read_only"],
         "default_ai_enabled": defaults["ai_enabled"],
+        "default_translate_enabled": defaults.get("translate_enabled", False),
         "candidate_package_contract": "passed",
         "nas_acceptance": "not_run",
         "public_release": "not_run",

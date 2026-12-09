@@ -181,3 +181,19 @@ def test_scanning_never_overwrites_a_newer_human_confirmation(tmp_path, timing):
         service._process(job, obj, inv, stale)
         assert seen == [answer]
     assert service.detail(obj["id"])["identity"] == answer
+
+
+def test_search_limits_describe_this_query_without_adopting_a_title(tmp_path):
+    adapter, obj, inv, _, _, _ = local_fixture(tmp_path)
+    service = G.GovernorService(tmp_path / "state", adapter)
+    run_scan(service, inv)
+    choices = [G.identity_from_media({"id": str(i), "media_source": "themoviedb", "type": "movie", "title": "同名",
+        "overview": "a synopsis " * 80}) for i in range(15)]
+    adapter.search = lambda query: choices + [choices[0]] if query == "同名" else []
+    found = service.search_candidates(obj["id"], "同名")
+    assert found["search_result"] == {"matched": 15, "shown_current": 12, "limit": 12}
+    assert len(found["candidates"]) == 12 and len(found["candidates"][0]["overview"]) <= 320
+    assert all("synopsis" not in term for term in G.media_aliases(found["candidates"][0]))
+    empty = service.search_candidates(obj["id"], "另一名称")
+    assert empty["search_result"]["matched"] == 0 and empty["candidates"] == found["candidates"]
+    assert empty["identity_state"] == "candidate" and not empty["identity"]

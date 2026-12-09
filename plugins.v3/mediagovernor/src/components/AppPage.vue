@@ -1,6 +1,9 @@
 <script setup>
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import ReviewInbox from './ReviewInbox.vue'
+import CandidateDesk from './CandidateDesk.vue'
+import { candidateKey, searchFeedback } from '../lib/candidate-desk.js'
+import { version as pluginVersion } from '../../package.json'
 import { shortReason } from '../lib/review-inbox.js'
 import { unwrapMoviePilotResponse } from '../lib/moviepilot-response.js'
 import { layerLabel, mappingCounts, discProbeFacts } from '../lib/adjudication-view.js'
@@ -13,6 +16,8 @@ const showRecord = ref(false)
 const message = ref('')
 const resultSyncError = ref(false)
 const selected = ref(null)
+const detailDialog = ref(null)
+let returnTo = null
 const discReceipt = ref(null)
 const discProbing = ref(false)
 const repairPlan = ref(null)
@@ -20,8 +25,11 @@ const confirmingRepair = ref(false)
 const identityQuery = ref('')
 const selectedFileRefs = ref([])
 const choosingIdentity = ref(false)
+const pickingScopeNeeded = computed(() => Boolean(selected.value?.digest?.membership_review_required) && !String(selected.value?.source?.object?.group_key || '').startsWith('membership:'))
 const picked = ref(null)
-const showAllCandidates = ref(false)
+const detailSearchState = ref('')
+const candidateMapping = computed(() => ({ season: mappingSeason.value === '' ? null : Number(mappingSeason.value), episode_group: mappingGroup.value || null,
+  epformat: mappingFormat.value || mappingOffset.value ? { ...(selected.value?.identity?.epformat || {}), format: mappingFormat.value || null, offset: mappingOffset.value || null } : selected.value?.identity?.epformat || null }))
 const mapLimit = ref(6)
 const mappingIssues = computed(() => (selected.value?.adjudication?.mapping?.per_file || []).filter(row => ['partial','conflict'].includes(row.status)))
 const episodeLabel = ([season, start, end] = []) => `${season == null ? '季未知' : `S${season}`} · ${start == null ? '集未知' : `E${start}${end != null && end !== start ? `–${end}` : ''}`}`
@@ -168,6 +176,7 @@ async function cancel () {
 }
 
 async function openItem (item, group) {
+  returnTo = typeof document !== 'undefined' ? document.activeElement : null
   const revision = ++detailRevision
   discReceipt.value = null
   busy.value = true
@@ -179,7 +188,7 @@ async function openItem (item, group) {
     if (revision !== detailRevision) return
     selected.value = detail
     picked.value = null
-    showAllCandidates.value = false
+    detailSearchState.value = ''
     mapLimit.value = 6
     selected.value.finding = group === 'history' ? { ...item, current_job: false } : item
     selected.value.reviewGroup = group
@@ -192,6 +201,8 @@ async function openItem (item, group) {
     mappingGroup.value = detail.identity?.episode_group || ''
     mappingFormat.value = detail.identity?.epformat?.format || ''
     mappingOffset.value = detail.identity?.epformat?.offset || ''
+    await nextTick()
+    if (revision === detailRevision) detailDialog.value?.querySelector('.close')?.focus({ preventScroll: true })
   } catch (error) {
     failure(error, '没有读到这部作品的证据')
   } finally {
@@ -218,11 +229,6 @@ async function probeDisc () {
   }
 }
 
-function candidateKey (candidate) {
-  const source = ['tmdb', 'the_movie_db'].includes(String(candidate?.media_source || '').toLowerCase()) ? 'themoviedb' : String(candidate?.media_source || '').toLowerCase()
-  return `${source}:${candidate?.media_id || ''}:${candidate?.media_type || 'unknown'}`
-}
-
 function editIdentity () {
   picked.value = null
   choosingIdentity.value = true
@@ -233,11 +239,12 @@ function editIdentity () {
 
 async function confirmIdentity (candidate) {
   if (!selected.value) return
+  const revision = detailRevision
   busy.value = true
   try {
-    const mapping = { season: mappingSeason.value === '' ? null : Number(mappingSeason.value), episode_group: mappingGroup.value || null,
-      epformat: mappingFormat.value || mappingOffset.value ? { ...(selected.value.identity?.epformat || {}), format: mappingFormat.value || null, offset: mappingOffset.value || null } : selected.value.identity?.epformat || null }
+    const mapping = candidateMapping.value
     const result = await post('plugin/MediaGovernor/identity/confirm', { object_id: selected.value.id, candidate_key: candidateKey(candidate), mapping, ...(selectedFileRefs.value.length ? { file_refs: selectedFileRefs.value } : {}) })
+    if (revision !== detailRevision) { await refresh(); return }
     message.value = result?.queued_rechecks ? '身份已保存，已排队局部重查，不会重新扫描全部目录。' : '身份已保存，只重新核对这个源容器。'
     selected.value = null
     await refresh()
@@ -264,13 +271,14 @@ async function searchCandidates () {
     if (revision !== detailRevision || selected.value?.id !== objectId) return
     selected.value = result
     picked.value = null
-    showAllCandidates.value = false
+    detailSearchState.value = ''
     selected.value.finding = finding
     selected.value.reviewGroup = reviewGroup
     choosingIdentity.value = true
-    message.value = '数据库只提供候选，请核对年份和类型后选择。'
+    detailSearchState.value = searchFeedback(result)
+    message.value = ''
   } catch (error) {
-    failure(error, '没有读到数据库候选')
+    if (revision === detailRevision && selected.value?.id === objectId) detailSearchState.value = '这次没能查到数据库。之前的候选仍保留，可以稍后重试。'
   } finally {
     busy.value = false
   }
@@ -332,6 +340,14 @@ async function executeRepair () {
   }
 }
 
+function containFocus (event) {
+  if (event.key !== 'Tab' || !detailDialog.value) return
+  const controls = [...detailDialog.value.querySelectorAll('button:not(:disabled),input:not(:disabled),select:not(:disabled),summary,[href]')].filter(el => el.getClientRects().length)
+  if (!controls.length) return
+  const first = controls[0], last = controls[controls.length - 1]
+  if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus() }
+  else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus() }
+}
 function closeDetail () {
   detailRevision++
   discReceipt.value = null
@@ -339,6 +355,8 @@ function closeDetail () {
   repairPlan.value = null
   confirmingRepair.value = false
   previewing.value = false
+  const trigger = returnTo; returnTo = null
+  nextTick(() => { if (!selected.value && trigger?.isConnected) trigger.focus({ preventScroll: true }) })
 }
 
 onMounted(async () => {
@@ -353,7 +371,7 @@ onBeforeUnmount(() => { window.clearInterval(timer); refreshRevision++; detailRe
     <section class="hero">
       <div>
         <h1>作品审核台</h1>
-        <p class="lead small">MediaGovernor 5.1.17 · {{ readOnly ? '只读模式' : '已允许修复预览与确认' }}</p>
+        <p class="lead small">MediaGovernor {{ pluginVersion }} · {{ readOnly ? '只读模式' : '已允许修复预览与确认' }}</p>
       </div>
       <div class="actions">
         <button v-if="running" class="secondary" :disabled="stopping" @click="cancel">{{ stopping ? '正在停止…' : '停止检查' }}</button>
@@ -415,13 +433,38 @@ onBeforeUnmount(() => { window.clearInterval(timer); refreshRevision++; detailRe
     <ReviewInbox v-show="!showRecord" :snapshot="snapshot" @open="openItem" />
 
     <div v-if="selected" class="backdrop" @click.self="closeDetail">
-      <section class="modal" role="dialog" aria-modal="true" :aria-label="selected.title">
+      <section ref="detailDialog" class="modal" role="dialog" aria-modal="true" :aria-label="selected.title" @keydown.tab="containFocus" @keydown.esc.stop.prevent="closeDetail">
         <button class="close" aria-label="关闭" @click="closeDetail">×</button>
-        <h2>{{ selected.identity?.title || selected.title }}</h2>
+        <h2 class="object-heading">{{ selected.identity?.title || selected.digest?.container_hint || selected.title }}</h2>
         <p v-if="selected.finding" class="lead">{{ shortReason(selected.finding, selected.reviewGroup) }}</p>
         <p v-if="message" class="warning" role="alert">{{ message }}</p>
         <p v-if="selected.repair_result?.status" class="notice">最近修复回读：{{ ({ running: '执行中，尚未完成', partial_or_failed: '部分执行或失败；旧许可已失效，请重新检查和预览', verification_pending: '等待回读，不能算成功', verification_read_error: '回读失败，不能算成功', verification_failed: '回读未通过，请重新检查', verified: '新入口与清理范围已回读通过' })[selected.repair_result.status] || '尚未完成' }}。已处理 {{ selected.repair_result.completed_sources?.length || 0 }} 个源文件。</p>
 
+        <CandidateDesk :key="selected.id" :detail="selected" :picked="picked" :active-identity="identityReady && !choosingIdentity ? selected.identity : null"
+          :editable="!identityReady || choosingIdentity" :api-post="post" :busy="busy || previewing" :mapping="candidateMapping" :file-refs="selectedFileRefs"
+          :query="identityQuery" :search-state="detailSearchState" :translation-enabled="status.translate_enabled === true" @update:file-refs="selectedFileRefs=$event" @update:query="identityQuery=$event" @search="searchCandidates" @pick="picked=$event" @edit="editIdentity" />
+        <section v-if="!identityReady || choosingIdentity" class="choice-area save-choice">
+          <h3>采用这个候选</h3>
+          <p v-if="!selected.source?.object?.complete" class="warning">文件清单还没读全，请重新检查后再保存。</p>
+          <details>
+            <summary>季集映射（可选，0 表示特别篇）</summary>
+            <label>固定季度 <input v-model="mappingSeason" type="number" min="0" max="999" placeholder="自动解析" /></label>
+            <label>官方剧集组 ID <input v-model="mappingGroup" maxlength="200" /></label>
+            <label>官方集数识别格式 <input v-model="mappingFormat" maxlength="200" /></label>
+            <label>集数偏移 <input v-model="mappingOffset" maxlength="30" /></label>
+            <p class="notice">只在默认季集不适用时填写；确认后会同作品身份一起保存，并用于官方预览和执行。</p>
+          </details>
+          <p v-if="selected.digest?.episode_mapping_review" class="warning">部分裸集号依据同容器共同标题归纳，仅用于搜索；执行集号仍须检查官方预览，必要时设置映射。</p>
+          <p>所选作品：{{ picked ? (picked.title || picked.original_title) : '尚未选择候选' }} · {{ selectedFileRefs.length ? `所选 ${selectedFileRefs.length} 个文件` : pickingScopeNeeded ? '请先选适用文件' : '当前作品' }}。只保存作品身份和季集设置，不整理文件。</p>
+          <button class="primary" :disabled="!picked || busy || !selected.source?.object?.complete || (pickingScopeNeeded && !selectedFileRefs.length)" @click="confirmIdentity(picked)">保存所选身份</button>
+        </section>
+        <section v-if="identityReady && !choosingIdentity" class="choice-area">
+          <h3>已采用的作品</h3>
+          <p>{{ selected.identity.title || selected.identity.original_title }} · {{ selected.identity.year || '年份未知' }} · {{ selected.identity.media_type }} · {{ selected.identity.media_source }}/{{ selected.identity.media_id }}</p>
+          <button v-if="!selected.relations?.disc_status && !selected.source?.object?.disc_title" class="secondary" :disabled="busy || previewing || !selected.source?.object?.complete" @click="previewRepair">{{ previewing ? '正在后台生成只读预览…' : '重新读取并生成修复预览' }}</button>
+        </section>
+
+        <details class="evidence previous"><summary>上次检查的依据</summary>
         <div class="facts">
           <div><span>文件读取</span><b>{{ selected.source?.object?.complete ? '完整' : '未完整' }}</b></div>
           <div><span>作品身份</span><b>{{ selected.identity_state === 'confirmed' ? '你已确认' : selected.identity_state === 'verified' ? '自动核验通过' : '尚未确定' }}</b></div>
@@ -451,7 +494,7 @@ onBeforeUnmount(() => { window.clearInterval(timer); refreshRevision++; detailRe
             <p class="notice">查询次数 {{ discReceipt.strict_read_attempts }}；目标读取 {{ discReceipt.timing_ms?.target ?? '—' }} ms，源读取 {{ discReceipt.timing_ms?.source ?? '—' }} ms。仅代表单个文件和保存的预览，不证明独立硬链接。</p>
           </div>
         </section>
-        <details class="evidence"><summary>查看判断依据和原文件名</summary><p>{{ selected.title }} · {{ provenanceLabel }}</p>
+        <details class="evidence"><summary>更多核对细节</summary><p>{{ selected.title }} · {{ provenanceLabel }}</p>
         <p v-for="fact in selected.finding?.findings || [selected.finding]" :key="fact?.id || fact?.reason" class="notice">{{ fact?.reason }}</p>
         <section v-if="selected.adjudication?.schema_version" aria-label="独立证据状态">
           <h3>各层事实分别保留</h3>
@@ -492,50 +535,7 @@ onBeforeUnmount(() => { window.clearInterval(timer); refreshRevision++; detailRe
         <p v-if="selected.relations?.coverage" class="notice">候选已记录 {{ selected.relations.pairs?.length || 0 }} 对，本轮已查 {{ selected.relations.coverage.checked_pairs || 0 }} 对，待查 {{ selected.relations.coverage.pending_pairs || 0 }} 对。{{ selected.relations.coverage.note }}</p>
         <p v-if="selected.relations?.coverage" class="notice">源视频 {{ selected.relations.coverage.source_video_count ?? '未知' }} 个，已证实关联 {{ selected.relations.coverage.linked_source_count ?? '未知' }} 个，未关联或未证实 {{ selected.relations.coverage.unlinked_or_unproven_sources ?? '未知' }} 个；候选对数不是已覆盖视频数。</p>
         </details>
-        <form v-if="!identityReady || choosingIdentity" class="choice-area" @submit.prevent="searchCandidates">
-          <label for="identity-query">搜索正确作品（不使用 AI）</label>
-          <input id="identity-query" v-model="identityQuery" type="search" maxlength="120" required />
-          <button class="secondary" :disabled="busy || previewing">查询数据库候选</button>
-        </form>
-
-        <section v-if="!identityReady || choosingIdentity" class="choice-area">
-          <h3>请选择正确作品</h3>
-          <p class="notice">先比较名称、年份和类型。没有合适的可以直接关闭，保留待办。</p>
-          <p v-if="!selected.source?.object?.complete" class="warning">源文件尚未读取完整，请重新检查后再确认身份。</p>
-          <p v-if="!selected.candidates.length" class="warning">尚无可用候选。可以在上方搜索作品；本项不会被算成正常。</p>
-          <details>
-            <summary>季集映射（可选，0 表示特别篇）</summary>
-            <label>固定季度 <input v-model="mappingSeason" type="number" min="0" max="999" placeholder="自动解析" /></label>
-            <label>官方剧集组 ID <input v-model="mappingGroup" maxlength="200" /></label>
-            <label>官方集数识别格式 <input v-model="mappingFormat" maxlength="200" /></label>
-            <label>集数偏移 <input v-model="mappingOffset" maxlength="30" /></label>
-            <p class="notice">只在默认季集不适用时填写；确认后会同作品身份一起保存，并用于官方预览和执行。</p>
-          </details>
-          <p v-if="selected.digest?.episode_mapping_review" class="warning">部分裸集号依据同容器共同标题归纳，仅用于搜索；执行集号仍须检查官方预览，必要时设置映射。</p>
-          <details v-if="selected.digest?.membership_review_required"><summary>选择适用文件 · 已选 {{ selectedFileRefs.length }} 个</summary><fieldset>
-            <legend>这里有多组标题线索：请先选出属于同一作品的文件</legend>
-            <button v-for="group in selected.file_groups || []" :key="group.hint" type="button" class="secondary" @click="selectedFileRefs = [...new Set([...selectedFileRefs, ...group.refs])]">选择 {{ group.hint }}（{{ group.count }} 个）</button>
-            <button type="button" class="secondary" @click="selectedFileRefs = []">清空所选</button>
-            <label v-for="file in visibleFiles" :key="file.ref"><input v-model="selectedFileRefs" type="checkbox" :value="file.ref" /> {{ file.name }}</label>
-            <div><button class="secondary" :disabled="filePage === 0" @click="filePage--">上一页</button> 第 {{ filePage + 1 }} 页 <button class="secondary" :disabled="(filePage + 1) * 100 >= selected.files.length" @click="filePage++">下一页</button></div>
-            <p class="notice">未选择的文件会继续保留在待确认区，不会遗漏或跟着这部作品整理。</p>
-          </fieldset></details>
-          <div class="candidate-grid"><button v-for="candidate in (showAllCandidates ? selected.candidates : selected.candidates.slice(0,3))" :key="candidateKey(candidate)" class="candidate" :aria-pressed="picked === candidate" :disabled="busy" @click="picked = candidate">
-            <b>{{ candidate.title || candidate.original_title || '未命名候选' }}</b>
-            <span>{{ candidate.year || '年份未知' }} · {{ ({movie:'电影',tv:'剧集'})[candidate.media_type] || candidate.media_type || '类型未知' }}</span><span>{{ candidate.original_title || '原名未提供' }}</span>
-          </button></div>
-          <button v-if="!showAllCandidates && selected.candidates.length>3" class="secondary" @click="showAllCandidates=true">查看其余 {{ selected.candidates.length-3 }} 个候选</button>
-          <p v-if="picked">将保存「{{ picked.title || picked.original_title }}」 · {{ selectedFileRefs.length ? `所选 ${selectedFileRefs.length} 个文件` : '当前对象' }}。只保存身份和映射。</p>
-          <button class="primary" :disabled="!picked || busy || !selected.source?.object?.complete || (selected.digest?.membership_review_required && !selectedFileRefs.length)" @click="confirmIdentity(picked)">保存所选身份</button>
-        </section>
-
-        <section v-else class="choice-area">
-          <h3>{{ selected.identity.title || selected.identity.original_title }}</h3>
-          <p>{{ selected.identity.year || '年份未知' }} · {{ selected.identity.media_type }} · {{ selected.identity.media_source }}/{{ selected.identity.media_id }}</p>
-          <button class="secondary" :disabled="busy || previewing" @click="editIdentity">身份或季集不对？纠正它</button>
-          <button v-if="!selected.relations?.disc_status && !selected.source?.object?.disc_title" class="secondary" :disabled="busy || previewing || !selected.source?.object?.complete" @click="previewRepair">{{ previewing ? '正在后台生成只读预览…' : '重新读取并生成修复预览' }}</button>
-        </section>
-
+        </details>
         <section v-if="repairPlan" class="preview">
           <h3>整理前后对比</h3>
           <div class="compare-head"><b>原文件</b><b>当前硬链接</b><b>修复后</b></div>
@@ -560,4 +560,5 @@ onBeforeUnmount(() => { window.clearInterval(timer); refreshRevision++; detailRe
 .choice-area input[type=search]{max-width:100%;padding:8px;margin:8px;border:1px solid var(--line);border-radius:8px;color:var(--ink);background:var(--paper)}.choice-area fieldset{border:1px solid var(--line);margin-top:12px}.choice-area fieldset label{display:block;overflow-wrap:anywhere;margin:6px 0}
 .governor-shell{--ink:rgb(var(--v-theme-on-surface,242,245,250));--muted:rgba(var(--v-theme-on-surface,242,245,250),.68);--line:rgba(var(--v-theme-on-surface,242,245,250),.13);--paper:rgba(var(--v-theme-surface-variant,var(--v-theme-surface,31,27,46)),.54);--surface:rgba(var(--v-theme-surface,31,27,46),.88);--primary:rgb(var(--v-theme-primary,179,157,219));--primary-soft:rgba(var(--v-theme-primary,179,157,219),.15);--amber:rgb(var(--v-theme-warning,255,183,77));--red:rgb(var(--v-theme-error,239,83,80));color:var(--ink);display:grid;gap:16px;padding:20px;max-width:1180px;margin:auto}.governor-shell h1,.governor-shell h2,.governor-shell h3,.governor-shell b,.governor-shell strong{color:var(--ink)}.hero,.status-card,.panel{background:var(--surface);border:1px solid var(--line);border-radius:18px;box-shadow:0 14px 40px rgba(0,0,0,.18);backdrop-filter:blur(16px)}.hero{display:flex;justify-content:space-between;gap:24px;align-items:flex-start;padding:26px;background:linear-gradient(135deg,var(--primary-soft),rgba(var(--v-theme-surface,31,27,46),.94) 56%,rgba(var(--v-theme-background,18,15,28),.9))}.eyebrow{margin:0 0 7px;color:var(--primary);font-size:12px;font-weight:800;letter-spacing:.12em;text-transform:uppercase}.hero h1,.modal h2{margin:0;font-size:30px;line-height:1.15}.lead{max-width:720px;color:var(--muted);line-height:1.65}.lead.small{font-size:14px}.actions{display:flex;align-items:flex-start;gap:9px;flex-wrap:wrap;justify-content:flex-end}button{font:inherit}.primary,.secondary,.danger{border-radius:11px;padding:10px 15px;font-weight:700;cursor:pointer}.primary{border:0;color:rgb(var(--v-theme-on-primary,255,255,255));background:var(--primary)}.secondary{border:1px solid var(--line);background:var(--paper);color:var(--ink)}.danger{border:0;color:white;background:var(--red)}button:disabled{opacity:.48;cursor:not-allowed}.advanced{position:relative}.advanced summary{cursor:pointer;color:var(--muted);padding:10px}.advanced[open]{min-width:210px}.advanced p{font-size:12px;color:var(--muted);max-width:220px}.status-card{padding:17px 20px}.status-line{display:flex;justify-content:space-between;align-items:center}.status-line div{display:grid;gap:3px}.status-line span{color:var(--muted);font-size:13px}.bar{height:6px;background:rgba(var(--v-theme-on-surface,242,245,250),.09);border-radius:99px;margin-top:12px;overflow:hidden}.bar i{display:block;height:100%;background:var(--primary);transition:width .25s}.notice,.warning{font-size:1rem;line-height:1.55}.notice{color:var(--ink)}.warning{color:var(--amber)}.summary-grid{display:grid;grid-template-columns:repeat(4,1fr);gap:12px}.summary-grid article{display:grid;gap:4px;padding:17px 19px;background:var(--paper);border:1px solid var(--line);border-radius:14px}.summary-grid strong{font-size:27px}.summary-grid span{font-size:12px;color:var(--muted)}.panel{overflow:hidden}.panel header{display:flex;justify-content:space-between;align-items:center;padding:20px 22px 14px}.panel h2{margin:0;font-size:19px}.panel header>span{color:var(--muted);font-size:13px}.result-row{width:100%;display:flex;justify-content:space-between;gap:18px;text-align:left;padding:15px 22px;border:0;border-top:1px solid var(--line);background:transparent;color:var(--ink);cursor:pointer}.result-row:hover{background:var(--primary-soft)}.result-row span{display:grid;gap:5px}.result-row small{color:var(--muted);line-height:1.45}.result-row i{font-style:normal;color:var(--primary);white-space:nowrap}.review-panel{border-color:rgba(var(--v-theme-warning,255,183,77),.3)}.error-panel{border-color:rgba(var(--v-theme-error,239,83,80),.3)}.empty{padding:4px 22px 22px;color:var(--muted)}.backdrop{position:fixed;inset:0;background:rgba(5,4,9,.74);display:grid;place-items:center;padding:20px;z-index:50}.modal{position:relative;width:min(920px,96vw);max-height:90vh;overflow:auto;background:rgb(var(--v-theme-surface,31,27,46));color:var(--ink);border:1px solid var(--line);border-radius:20px;padding:28px;box-shadow:0 24px 80px #0008}.close{position:absolute;right:18px;top:14px;border:0;background:transparent;color:var(--ink);font-size:28px;cursor:pointer}.facts{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin:20px 0}.facts div{display:grid;gap:5px;padding:12px;background:var(--paper);border-radius:10px}.facts span{font-size:12px;color:var(--muted)}.choice-area{border-top:1px solid var(--line);padding-top:18px}.candidate{width:100%;display:grid;gap:5px;text-align:left;border:1px solid var(--line);background:var(--paper);color:var(--ink);border-radius:11px;padding:12px;margin:8px 0;cursor:pointer}.candidate:hover{border-color:var(--primary)}.candidate span{font-size:12px;color:var(--muted)}.preview{margin-top:22px;padding-top:18px;border-top:1px solid var(--line)}.compare-head,.compare-row{display:grid;grid-template-columns:1fr 1fr 1fr;gap:9px;padding:10px;border-bottom:1px solid var(--line)}.compare-head{background:var(--paper);font-size:12px}.compare-row span{overflow-wrap:anywhere;font-size:12px}.final-confirm{display:flex;align-items:center;justify-content:flex-end;gap:10px;margin-top:12px}@media(max-width:760px){.governor-shell{padding:12px}.hero{display:grid}.actions{justify-content:flex-start}.summary-grid{grid-template-columns:1fr 1fr}.facts{grid-template-columns:1fr}.compare-head{display:none}.compare-row{grid-template-columns:1fr}.result-row{display:grid}.modal{padding:22px 16px}}
 @media(prefers-reduced-motion:reduce){*{scroll-behavior:auto!important;transition:none!important}}
+.modal{width:min(1120px,calc(100vw - 2rem));padding:clamp(1rem,2.5vw,2rem);overscroll-behavior:contain}.modal .object-heading{font-size:clamp(1.35rem,2.3vw,1.8rem);line-height:1.3;overflow-wrap:anywhere;padding-inline-end:2.5rem}.modal>.lead{margin:.25rem 0 1rem}.previous{border-block-start:1px solid var(--line);padding-block-start:1rem}.save-choice{margin-block:1rem;display:grid;gap:.55rem}.save-choice>.primary{justify-self:start}.save-choice>p{margin:0}.choice-area label{overflow-wrap:anywhere}.modal .close:focus-visible{outline:2px solid var(--primary)}@media(max-width:760px){.backdrop{padding:0}.modal{max-height:94dvh;width:calc(100vw - .75rem);padding:1rem;border-radius:.8rem}.modal .close{top:.45rem;right:.65rem}}
 </style>
