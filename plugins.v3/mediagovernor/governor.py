@@ -38,6 +38,9 @@ DISC_DIRECTORIES = {"bdmv", "video_ts"}
 AI_TIMEOUT_SECONDS = 45
 MOVIEPILOT_TIMEOUT_SECONDS = 30
 SEARCH_TIMEOUT_SECONDS = 20
+MAX_NAME_DETAILS = 3
+NAME_DETAIL_TIMEOUT_SECONDS = 4
+NAME_DETAIL_CACHE_SECONDS = 600
 DISC_PROBE_READ_SECONDS = 4
 MAX_READ_WORKERS = 8
 MAX_RELATION_PAIRS = 64
@@ -414,7 +417,17 @@ def candidate_display_fields(data: dict[str, Any]) -> dict[str, Any]:
             fields[key] = value
     directors = data.get("directors")
     if isinstance(directors, list):
-        names = [v if isinstance(v, str) else model_dict(v).get("name") for v in directors]
+        names = []
+        for value in directors:
+            if isinstance(value, str):
+                names.append(value)
+                continue
+            credit = model_dict(value)
+            job = str(credit.get("job") or "").strip().casefold()
+            # TMDB's host projection also puts writers, editors and producers here.
+            # A role-less record remains compatible with Douban/Bangumi and older DTOs.
+            if not job or job in {"director", "series director", "chief director", "导演", "总导演", "監督"}:
+                names.append(credit.get("name"))
         names = list(dict.fromkeys(v.strip()[:100] for v in names if isinstance(v, str) and v.strip()))
         if names:
             fields["directors"] = names[:4]
@@ -536,6 +549,31 @@ def title_key(value: Any) -> str:
     return re.sub(r"[\W_]+", "", str(value or "").casefold(), flags=re.UNICODE)
 
 
+def catalog_year(candidate):
+    value = str(candidate.get("year") or "").strip()
+    return value if re.fullmatch(r"[0-9]{4}", value) else ""
+
+
+def incomplete_name_candidates(works, candidates):
+    """Only same-title registered records whose year is needed for this display lookup."""
+    missing = {}
+    for row in candidates:
+        if not isinstance(row, dict) or catalog_year(row):
+            continue
+        key = identity_key(row)
+        kind = media_type_key(row.get("media_type"))
+        if key.partition(":")[0] not in {"themoviedb", "douban", "bangumi", "imdb"} or kind == "unknown":
+            continue
+        aliases = {title_key(value) for value in media_aliases(row)}
+        refs = {ref for ref, work in works.items() if work.year and title_key(work.title) in aliases
+                and (not work.is_series or kind == "tv")}
+        if refs:
+            if key not in missing:
+                missing[key] = (row, set())
+            missing[key][1].update(refs)
+    return missing
+
+
 def catalog_work_names(works, candidates):
     """Match the registered basename to a unique saved database record, solely for display."""
     labels = {"themoviedb": "TMDB", "douban": "豆瓣", "bangumi": "Bangumi", "imdb": "IMDb"}
@@ -557,7 +595,7 @@ def catalog_work_names(works, candidates):
         for key, source, kind, row in index.get(title_key(work.title), []):
             if work.is_series and kind != "tv":
                 continue
-            year = str(row.get("year") or "")
+            year = catalog_year(row)
             if work.year and year and year != str(work.year):
                 continue
             titles = matches.setdefault(key, set())
@@ -1699,6 +1737,7 @@ class GovernorService:
         self.ai_enabled = ai_enabled
         self.translate_enabled = translate_enabled
         self._translator = SourceTranslator()
+        self._name_detail_cache = {}
         self.read_only = read_only
         self.task_evidence_enabled = task_evidence_enabled
         self.task_event_kinds: tuple[str, ...] = ()
@@ -3786,6 +3825,42 @@ class GovernorService:
             "files": [review_file(row, source_root, include_search=True) for row in entries],
         }
 
+    def _catalog_name_details(self, object_id, fingerprint_value, works, candidates):
+        """Bounded public metadata reads; never save or confirm an object's identity."""
+        missing = incomplete_name_candidates(works, candidates)
+        if not missing:
+            return candidates, set()
+        basis = stable_id(object_id, fingerprint_value, json_text(candidates, sort_keys=True))
+        now = time.monotonic()
+        details, queries = {}, []
+        with self._lock:
+            for key, (choice, _) in sorted(missing.items()):
+                cached = self._name_detail_cache.get((basis, key))
+                if cached and now - cached[0] < NAME_DETAIL_CACHE_SECONDS:
+                    details[key] = cached[1]
+                elif len(queries) < MAX_NAME_DETAILS:
+                    queries.append((key, choice))
+        read = getattr(self.adapter, "media_info", None)
+        if queries and callable(read):
+            responses = self._readonly_many(None, "补查候选年份", [(read, (choice,)) for _, choice in queries],
+                                            timeout=NAME_DETAIL_TIMEOUT_SECONDS, concurrency=MAX_NAME_DETAILS)
+            for (key, _), response in zip(queries, responses):
+                if isinstance(response, Exception):
+                    continue
+                detail = public_identity(identity_from_media(response))
+                if identity_key(detail) != key or not catalog_year(detail):
+                    continue
+                details[key] = catalog_year(detail)
+                with self._lock:
+                    self._name_detail_cache[(basis, key)] = (time.monotonic(), details[key])
+                    while len(self._name_detail_cache) > 128:
+                        self._name_detail_cache.pop(next(iter(self._name_detail_cache)))
+        # Only fill the missing year. Missing detail names must not silently erase a competitor.
+        enriched = [{**row, "year": details[identity_key(row)]} if identity_key(row) in details else row
+                    for row in candidates]
+        unresolved = set().union(*(refs for _, refs in incomplete_name_candidates(works, enriched).values()))
+        return enriched, unresolved
+
     def translate_source(self, object_id, fingerprint_value, refs, include_title=False):
         def result(status, message):
             return {"status": status, "message": message, "translations": {}, "remaining": 0}
@@ -3824,22 +3899,33 @@ class GovernorService:
             work = source_work_title(name, directory=directory)
             if work:
                 works[ref] = work
+        candidates, unresolved = self._catalog_name_details(object_id, fingerprint_value, works, candidates)
+        # A public metadata wait must not spend model tokens against a superseded selection.
+        if self.ledger.one("SELECT fingerprint, identity_json, candidates_json FROM identities WHERE object_id=?", (object_id,)) != saved:
+            return result("stale", "候选作品已更新，请再查一次。")
+        current = self.ledger.one("SELECT fingerprint,status FROM objects WHERE id=?", (object_id,))
+        if not current or current["status"] == "REMOVED" or current["fingerprint"] != fingerprint_value:
+            return result("stale", "原文件清单已更新，请重新打开作品。")
         catalog, ambiguous = catalog_work_names(works, candidates)
+        catalog = {ref: value for ref, value in catalog.items() if ref not in unresolved}
+        ambiguous = [ref for ref in ambiguous if ref not in unresolved]
         pending = {ref: names[ref] for ref, work in works.items()
-                   if ref not in catalog and ref not in ambiguous and work.model_term}
+                   if ref not in catalog and ref not in ambiguous and ref not in unresolved and work.model_term}
         if pending and self.translate_enabled:
             translated = self._translator.translate(pending)
         elif pending:
             translated = result("disabled", "可用原名查数据库。需要 AI 建议时，在媒体治理设置中开启「查作品中文名」。")
+        elif unresolved:
+            translated = result("incomplete", "有候选缺少年份，暂时无法确定中文名。可稍后重试，或在上方查平台详情。")
         elif ambiguous:
             translated = result("ambiguous", "有同名候选，请在上方比较作品的年份和类型。")
         elif catalog:
             translated = result("translated", "已找到数据库候选的收录名，可以在上方比较作品。")
         else:
             translated = result("no_titles", "缺少可核对的作品名，可以在上方输入关键词查数据库。")
-        translated.update(catalog_names=catalog, ambiguous_refs=ambiguous,
+        translated.update(catalog_names=catalog, ambiguous_refs=ambiguous, unresolved_refs=sorted(unresolved),
                           search_terms={ref: work.title for ref, work in works.items()},
-                          done_refs=sorted((set(names) - pending.keys()) | translated["translations"].keys()))
+                          done_refs=sorted((set(names) - pending.keys() - unresolved) | translated["translations"].keys()))
         if self.ledger.one("SELECT fingerprint, identity_json, candidates_json FROM identities WHERE object_id=?", (object_id,)) != saved:
             return result("stale", "候选作品已更新，请再查一次。")
         current = self.ledger.one("SELECT fingerprint,status FROM objects WHERE id=?", (object_id,))

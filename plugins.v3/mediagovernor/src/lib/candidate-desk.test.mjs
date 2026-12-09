@@ -52,3 +52,45 @@ test('identical candidate labels stay distinguishable without showing IDs for or
   assert.match(candidateOptions([row])[0].label, /潮汐 \/ Tides · 2022 · 剧集 · 豆瓣$/)
   assert.deepEqual(candidateOptions([row, other]).map(r => r.label.slice(-7)), ['（条目 10）','（条目 11）'])
 })
+
+
+test('preview follows natural folder order while retaining original references', () => {
+  const rows = [
+    {ref:'s10',relative_parts:['Season 10','Show.E02.mkv']},
+    {ref:'e10',relative_parts:['Season 2','Show.E10.mkv']},
+    {ref:'e2',relative_parts:['Season 2','Show.E02.mkv']},
+    {ref:'orphan',name:'Loose.mkv'},
+    {ref:'dir',kind:'dir',relative_parts:['Season 2']},
+    {ref:'duplicate',relative_parts:['Season 2','Show.E02.mkv']},
+  ]
+  const files=sourceFiles(rows), original=files.map(f=>f.ref)
+  const scope=scopeFiles(files,[], '')
+  assert.deepEqual(scope.map(f=>f.ref), ['dir','duplicate','e2','e10','s10','orphan'])
+  const inside=scopeFiles(files,['Season 2'],'').filter(f=>!f.directory)
+  assert.deepEqual(inside.map(f=>f.ref), folderRows(inventoryTree(files),['Season 2']).map(f=>f.ref))
+  const previews=new Map(rows.map(f=>[f.ref,`target-${f.ref}`]))
+  assert.deepEqual(inside.map(f=>previews.get(f.ref)), ['target-duplicate','target-e2','target-e10'])
+  assert.deepEqual(scopeFiles(files,['Season 2'],'e2').map(f=>f.ref), ['e2'])
+  assert.deepEqual(scope.filter(f=>new Set(['e10','e2']).has(f.ref)).map(f=>f.ref), ['e2','e10'])
+  assert.deepEqual(files.map(f=>f.ref), original)
+})
+
+test('missing catalog year has an actionable retry instead of a disabled homonym result', () => {
+  const result=nameReceipt({unresolved_refs:['a'],done_refs:[]},'a')
+  assert.equal(result.done,false)
+  assert.match(result.note,/年份/)
+  assert.match(result.note,/重试/)
+})
+
+
+test('naturally equivalent folder labels still keep their children together', () => {
+  const files=sourceFiles([
+    {ref:'a',relative_parts:['Season 2','Episode 1.mkv']},
+    {ref:'b',relative_parts:['Season 02','Episode 2.mkv']},
+    {ref:'c',relative_parts:['Season 02','Episode 1.mkv']},
+    {ref:'d',relative_parts:['Season 2','Episode 2.mkv']}
+  ])
+  const tree=inventoryTree(files)
+  const traversal=folderRows(tree,[]).flatMap(dir=>folderRows(tree,[dir.name]).map(f=>f.ref))
+  assert.deepEqual(scopeFiles(files,[],'').map(f=>f.ref),traversal)
+})
