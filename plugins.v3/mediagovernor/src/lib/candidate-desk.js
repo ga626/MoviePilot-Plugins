@@ -55,11 +55,22 @@ export function folderAt (tree, parts) {
   for (const part of parts) { folder = folder.dirs.get(part); if (!folder) return null }
   return folder
 }
-export const sortedNames = (a,b) => a.localeCompare(b, 'zh-Hans', { numeric: true })
+export const sortedNames = (a,b) => a.localeCompare(b, 'zh-Hans', { numeric: true }) || (a < b ? -1 : a > b ? 1 : 0)
+// Flatten in the same directory-first, natural order as the source tree. Refs remain the join key.
+export function sourceOrder (a, b) {
+  for (let i = 0; i < Math.min(a.parts.length, b.parts.length); i++) {
+    const aDir = i < a.parts.length - 1 || a.directory
+    const bDir = i < b.parts.length - 1 || b.directory
+    if (aDir !== bDir) return aDir ? -1 : 1
+    const name = sortedNames(a.parts[i], b.parts[i])
+    if (name) return name
+  }
+  return a.parts.length - b.parts.length || sortedNames(a.ref, b.ref)
+}
 export function folderRows (tree, path) {
   const f = folderAt(tree, path)
   return f ? [...[...f.dirs.keys()].sort(sortedNames).map(name => ({ ...f.dirs.get(name).record, key: `dir:${name}`, name, folder: true })),
-    ...[...f.files].sort((a,b) => sortedNames(a.name,b.name)).map(file => ({ ...file, key: `file:${file.ref}` }))] : []
+    ...[...f.files].sort(sourceOrder).map(file => ({ ...file, key: `file:${file.ref}` }))] : []
 }
 // Only server-confirmed components may become folders. Never recover a hierarchy from an absolute path.
 export function pathParts (value) {
@@ -75,7 +86,7 @@ export function sourceFiles (rows) {
   })
 }
 export function scopeFiles (files, directory, focusedRef) {
-  return files.filter(f => (!focusedRef || f.ref === focusedRef) && directory.every((part, i) => i < f.parts.length - (f.directory ? 0 : 1) && f.parts[i] === part))
+  return files.filter(f => (!focusedRef || f.ref === focusedRef) && directory.every((part, i) => i < f.parts.length - (f.directory ? 0 : 1) && f.parts[i] === part)).sort(sourceOrder)
 }
 
 export function searchFeedback (result) {
@@ -94,6 +105,8 @@ export function nameReceipt (receipt, ref) {
   if (typeof record?.title === 'string' && record.title) {
     name = record.title
     source = record.source || '作品数据库'
+  } else if (receipt?.unresolved_refs?.includes(ref)) {
+    note = '有候选缺少年份，暂时无法确定中文名。可稍后重试，或在上方查平台详情。'
   } else if (receipt?.ambiguous_refs?.includes(ref)) {
     note = '有同名作品，请在上方比较年份和类型。'
   } else if (typeof suggestion === 'string' && suggestion) {

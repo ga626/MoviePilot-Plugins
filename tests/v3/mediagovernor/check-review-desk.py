@@ -11,6 +11,7 @@ PLUGIN = ROOT / 'plugins.v3/mediagovernor'
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--dist', type=Path, default=PLUGIN/'dist')
 parser.add_argument('--out', type=Path, help='Optional local screenshot and verification JSON directory')
+parser.add_argument('--receipt', type=Path, help='JSON verification receipt without screenshots')
 args = parser.parse_args()
 version = json.loads((PLUGIN/'package.json').read_text('utf-8'))['version']
 module = f'/bundle/v{version}/assets/remoteEntry.js'
@@ -19,6 +20,7 @@ import * as vue from '/vue.mjs';import{init,get}from'MODULE';init({vue:{[vue.ver
 const query=new URLSearchParams(location.search),multi=query.has('multi'), ids=['a'.repeat(24),'b'.repeat(24),'c'.repeat(24),'d'.repeat(24)];
 const candidates=[{title:'潮汐',original_title:'Tides',aliases:['海潮'],year:'2022',media_source:'themoviedb',media_type:'tv',media_id:'71'},{title:'潮汐',original_title:'Tides',year:'2010',media_source:'themoviedb',media_type:'movie',media_id:'83'}];
 const files=ids.map((ref,i)=>({ref,name:i===2?'Cover.jpg':i===3?'Loose.mkv':'Tides.mkv',kind:'file',search_term:i<2?'Tides':'',role:i===2?'attachment':'video',relative_parts:i===3?[]:[i===0?'Season 1':'Season 2',i===2?'Cover.jpg':'Tides.mkv']}));
+if(query.has('season'))files.splice(0,files.length,...[4,7,1,6,2,5,8,3].map(n=>({ref:String(n).repeat(24),name:`Tides.S01E${String(n).padStart(2,'0')}.mkv`,kind:'file',role:'video',relative_parts:[`Tides.S01E${String(n).padStart(2,'0')}.mkv`]})));
 const object={ id:'desk-test',fingerprint:'fixture:current',title:'Tides.1080p.TEST', source_root_name:'Tides',source_search_term:'Tides',digest:{container_hint:'Tides', membership_review_required:multi}, source:{object:{complete:!query.has('incomplete')}}, files,candidates:query.has('empty')?[]:candidates, file_groups:[{hint:'Tides',count:2,refs:ids.slice(0,2)}],identity_state:query.has('confirmed')?'confirmed':query.has('verified')?'verified':'candidate',identity:query.has('confirmed')||query.has('verified')?candidates[1]:{} };
 const audit={status:{job:{status:'completed',id:'audit',total:1,done:1},read_only:true,translate_enabled:!query.has('off')},problems:[],errors:[],confirmations:[{id:'f',object_id:'desk-test',title:'潮汐 · 合成样本',kind:'identity_confirmation',current_job:true,audit_reason:'database_ambiguous'}]};
 const wrap=x=>({data:{success:true,data:structuredClone(x)}}),api={get:async path=>wrap(path.endsWith('/findings')?audit:object),post:async(path,body)=>{calls.push([path,structuredClone(body)]);if(path.endsWith('/identity/search')){object.candidates=[{...candidates[0],title:'新候选名'}];return wrap(object)}
@@ -28,12 +30,13 @@ if(path.endsWith('/identity/details')){
 if(path.endsWith('/translate')){
  const requested=body.include_title?['@title',...body.file_refs]:body.file_refs;
  if(query.has('late'))await new Promise(resolve=>window.firstNameRequest=resolve);
+ if(query.has('missingyear')&&calls.filter(c=>c[0].endsWith('/translate')).length===1)return wrap({status:'incomplete',unresolved_refs:requested,done_refs:[],translations:{}});
  if(query.has('retry')&&calls.filter(c=>c[0].endsWith('/translate')).length===1)return wrap({status:'no_translation',message:'还没找到中文名。',done_refs:[],translations:{}});
  const indexed=query.has('off')?requested:requested.filter(id=>id==='@title');
  return wrap({status:'translated',message:'请对照片名、年份和类型。',search_terms:Object.fromEntries(requested.map(id=>[id,'Tides'])),done_refs:requested,
  catalog_names:Object.fromEntries(indexed.map(id=>[id,{title:'潮汐根名',source:'TMDB',media_id:'71',media_type:'tv'}])),
  translations:Object.fromEntries(requested.filter(id=>!indexed.includes(id)).map(id=>[id,'潮汐示例'])),remaining:0})}
-if(path.endsWith('/identity/preview')){if(body.candidate_key.endsWith(':tv')&& !multi) await new Promise(resolve=>window.firstPreview=resolve);return wrap({candidate_key:body.candidate_key,fingerprint:body.fingerprint,status:'partial',message:'有些文件需要另核。',rows:files.filter(f=>!body.file_refs || body.file_refs.includes(f.ref)).map((f,i)=>({ref:f.ref,status:f.role==='attachment'?'not_applicable':!f.relative_parts.length?'unavailable':'planned',target_library:'默认媒体库',target_parts:f.role==='attachment'||!f.relative_parts.length?[]:[body.candidate_key.endsWith(':tv')?'剧集':'电影',f.ref[0]+'.mkv'],message:f.role==='attachment'?'附件不参与正片预览。':!f.relative_parts.length?'缺少上层目录。':''}))})}throw Error('unexpected operation: '+path)}};vue.createApp(Page,{api}).mount('#app');</script></body></html>'''.replace('MODULE', module)
+if(path.endsWith('/identity/preview')){if(body.candidate_key.endsWith(':tv')&& !multi && !query.has('season')) await new Promise(resolve=>window.firstPreview=resolve);return wrap({candidate_key:body.candidate_key,fingerprint:body.fingerprint,status:'partial',message:'有些文件需要另核。',rows:files.filter(f=>!body.file_refs || body.file_refs.includes(f.ref)).map((f,i)=>({ref:f.ref,status:f.role==='attachment'?'not_applicable':!f.relative_parts.length?'unavailable':'planned',target_library:'默认媒体库',target_parts:f.role==='attachment'||!f.relative_parts.length?[]:[body.candidate_key.endsWith(':tv')?'剧集':'电影',f.ref[0]+'.mkv'],message:f.role==='attachment'?'附件不参与正片预览。':!f.relative_parts.length?'缺少上层目录。':''}))})}throw Error('unexpected operation: '+path)}};vue.createApp(Page,{api}).mount('#app');</script></body></html>'''.replace('MODULE', module)
 
 results = {}
 errors = []
@@ -164,6 +167,25 @@ with sync_playwright() as pw:
     expect(source).not_to_contain_text('潮汐根名')
     expect(source.get_by_role('button', name='查作品中文名')).to_be_enabled()
     results['name_lookup_retry'] = 'Unknown result can retry; a late lookup against older candidates cannot restore old names.'
+    source, target = open_case('?season')
+    page.get_by_role('combobox').select_option('themoviedb:71:tv')
+    expect(target.locator('.targets li')).to_have_count(8)
+    names = [f'Tides.S01E{n:02d}.mkv' for n in range(1,9)]
+    assert source.locator('.entry-text').all_text_contents() == names
+    assert target.locator('.targets .from').all_text_contents() == names
+    assert target.locator('.targets strong').all_text_contents() == [f'默认媒体库 / 剧集 / {n}.mkv' for n in range(1,9)]
+    source.get_by_role('button', name='Tides.S01E03.mkv', exact=True).click()
+    expect(target.locator('.targets li')).to_have_count(1)
+    expect(target.locator('.targets strong')).to_have_text('默认媒体库 / 剧集 / 3.mkv')
+    results['natural_episode_order'] = 'Eight shuffled episodes align with source order, keeping each target joined by ref; focus narrows to the correct episode.'
+    source, _ = open_case('?missingyear')
+    source.get_by_role('button', name='查作品中文名').click()
+    expect(source).to_contain_text('缺少年份')
+    expect(source.get_by_role('button', name='查作品中文名')).to_be_enabled()
+    source.get_by_role('button', name='查作品中文名').click()
+    expect(source.locator('.translated-title')).to_contain_text('潮汐根名')
+    expect(source).not_to_contain_text('缺少年份')
+    results['missing_year_retry'] = 'Incomplete catalog year is explained and retry remains enabled; successful second lookup clears the earlier message.'
     for state in ('confirmed', 'verified', 'empty', 'incomplete'):
         source, target = open_case('?' + state)
         chooser = page.get_by_role('region', name='候选作品', exact=True)
@@ -195,4 +217,7 @@ with sync_playwright() as pw:
     browser.close()
 if args.out:
     (args.out/'desk-checks.json').write_text(json.dumps({'scope':'synthetic host API, actual compiled federation page','checks':results,'runtime_errors':errors,'external_requests':external}, ensure_ascii=False, indent=2)+'\n', 'utf-8')
+if args.receipt:
+    args.receipt.parent.mkdir(parents=True, exist_ok=True)
+    args.receipt.write_text(json.dumps({'scope':'synthetic host API, actual compiled federation page','checks':results,'runtime_errors':errors,'external_requests':external}, ensure_ascii=False, indent=2)+'\n', 'utf-8')
 print(json.dumps(results, ensure_ascii=False))
