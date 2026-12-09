@@ -83,6 +83,37 @@ def test_bad_results_never_leak_or_show_the_wrong_folder(tmp_path, bad):
     assert 'private' not in json.dumps(result)
 
 
+def test_details_only_for_registered_candidate_and_returned_identity(tmp_path):
+    svc, host, obj, choices = desk(tmp_path)
+    first, other = choices
+    key = G.identity_key(first)
+    reads = []
+    def detail(c):
+        reads.append(G.identity_key(c))
+        return {**first, "release_date": "2024-09-02", "overview": "一个故事",
+                "directors": [{"name": "Example", "other": "private"}], "private": "omit"}
+    host.media_info = detail
+    for fp, k in [('expired', key), (obj['fingerprint'], 'douban:100:movie')]:
+        with pytest.raises(ValueError):
+            svc.candidate_details('one', fp, k)
+    assert not reads
+    before = svc.ledger.one("SELECT * FROM identities WHERE object_id=?", ('one',))
+    receipt = svc.candidate_details('one', obj['fingerprint'], key)
+    assert reads == [key] and receipt['candidate_key'] == key
+    assert receipt['record']['directors'] == ['Example'] and receipt['record']['overview'] == '一个故事'
+    assert 'private' not in json.dumps(receipt)
+    assert svc.ledger.one("SELECT * FROM identities WHERE object_id=?", ('one',)) == before
+    host.media_info = lambda _: other
+    with pytest.raises(ValueError):
+        svc.candidate_details('one', obj['fingerprint'], key)
+    def removed(_):
+        svc.ledger.execute("UPDATE objects SET status='REMOVED' WHERE id='one'")
+        return first
+    host.media_info = removed
+    with pytest.raises(ValueError):
+        svc.candidate_details('one', obj['fingerprint'], key)
+
+
 def test_unknown_source_scope_cannot_supply_a_fake_tree_or_target(tmp_path):
     svc, host, obj, choices = desk(tmp_path)
     for index, row in enumerate(obj['entries'][:2]):
@@ -131,6 +162,27 @@ def test_disc_preview_reports_only_whole_folder_and_does_not_traverse_leaves(tmp
     assert host.preview_calls == (0 if sibling else 1)
     if not sibling:
         assert result['rows'][0]['target_parts'] == ['Films', 'A disc'] and '整张原盘' in result['rows'][0]['message']
+
+
+def test_season_conflict_describes_only_the_affected_file(tmp_path):
+    svc, host, obj, choices = desk(tmp_path)
+    for index, row in enumerate(obj['entries'][:2], start=1):
+        row['name'] = f'Tides.S01E0{index}.mkv'
+        row['path'] = obj['root']['path'] + '/' + row['name']
+    obj['fingerprint'] = G.fingerprint(obj['entries'])
+    svc.ledger.upsert_object(obj)
+    choice = {**choices[0], 'media_type': 'tv'}
+    svc.ledger.save_identity('one', 'candidate', obj['fingerprint'], {}, [choice], 'needs_user_confirmation')
+    def preview(_source, files, _candidate):
+        return {'summary': {'total': 2, 'failed': 0}, 'items': [
+            {'source': row['path'], 'target': f'/fixture/library/Tides/Tides.S01E{episode:02d}.mkv',
+             'success': True} for row, episode in zip(files, [3, 2])]}
+    host.preview_files = preview
+    result = svc.candidate_preview('one', obj['fingerprint'], G.identity_key(choice))
+    assert result['status'] == 'partial'
+    assert result['rows'][0]['status'] == 'planned'
+    assert result['rows'][0]['message'] == '原文件为第 1 季 第 1 集，预览为第 1 季 第 3 集。'
+    assert result['rows'][1]['message'] == ''
 
 
 def test_display_destinations_distinguish_duplicate_library_names_and_prefer_deepest_root():

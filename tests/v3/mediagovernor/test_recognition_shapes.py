@@ -20,6 +20,34 @@ def test_host_projection_keeps_trusted_aliases_and_zero_copy_identity_fields():
     assert G.source_matches_database({"title": "My Brilliant Friend", "year": "2018", "media_type": "tv", "seasons": [1]}, projected)
 
 
+@pytest.mark.parametrize(('fields', 'expected'), [
+    ({'media_source': 'douban', 'douban_id': '99', 'tmdb_id': 12}, 'douban:99:movie'),
+    ({'media_source': 'douban', 'tmdb_id': 12}, ''),
+    ({'media_source': 'tmdb', 'douban_id': '99'}, ''),
+    ({'scrape_source': 'tmdb', 'media_id': '99'}, ''),
+    ({'media_source': 'douban', 'media_id': '0', 'douban_id': '99'}, ''),
+    ({'media_source': 'bangumi', 'bangumi_id': 33, 'tmdb_id': 12}, 'bangumi:33:movie'),
+    ({'media_source': 'tmdb', 'media_id': '12', 'douban_id': '99'}, 'themoviedb:12:movie'),
+    ({'source': 'douban', 'id': '99'}, 'douban:99:movie'),
+    ({'media_id': '99'}, ''),
+    ({'media_source': 'douban', 'media_id': '99', 'scrape_source': 'tmdb'}, 'douban:99:movie'),
+])
+def test_catalog_source_and_id_stay_paired(fields, expected):
+    assert G.identity_key(G.identity_from_media({'type': 'movie', **fields})) == expected
+
+
+def test_review_projection_keeps_public_details_and_language_evidence():
+    media = {"type": "movie", "media_source": "tmdb", "media_id": "13", "title": "潮汐",
+             "original_title": "潮汐", "original_language": "zh", "names": ["Tides"],
+             "directors": [{"name": "Example", "private": "hidden"}, "Example"],
+             "release_date": "2020-04-01", "first_air_date": "invalid", "private": "hidden"}
+    projected = G.public_identity(G.identity_from_media(media))
+    assert projected["directors"] == ["Example"] and projected["release_date"] == "2020-04-01"
+    assert "private" not in projected and "first_air_date" not in projected
+    names, ambiguous = G.catalog_work_names({"ref": G.source_work_title("Tides.1080p.mkv")}, [projected])
+    assert not ambiguous and names["ref"]["title"] == "潮汐"
+
+
 def test_native_search_does_not_manufacture_full_page_at_eight(monkeypatch):
     rows = [{"title": f"Film {n}", "year": "2000", "media_type": "movie", "media_source": "themoviedb", "media_id": str(n + 1)} for n in range(20)]
     adapter = G.MoviePilotAdapter()
@@ -124,7 +152,7 @@ def test_detail_alias_recovers_localised_search_without_query_injection(tmp_path
 
 def test_translation_detail_budget_never_chooses_first_or_discards_unchecked(tmp_path):
     adapter, obj, _, _, identity = audit_fixture(tmp_path)
-    adapter.search = lambda _: [{**identity, "title": f"译名{n}", "media_id": str(n)} for n in range(G.MAX_IDENTITY_DETAILS+1)]
+    adapter.search = lambda _: [{**identity, "title": f"译名{n}", "media_id": str(n)} for n in range(1, G.MAX_IDENTITY_DETAILS + 2)]
     service = G.GovernorService(tmp_path / "state", adapter)
     assert service._resolve_identity(obj, [])[0] == "candidate"
     assert len(adapter.detail_calls) == G.MAX_IDENTITY_DETAILS and adapter.recognize_calls == 0

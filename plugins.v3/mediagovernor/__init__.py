@@ -27,7 +27,7 @@ class MediaGovernor(_PluginBase):
     plugin_name = "媒体治理"
     plugin_desc = "逐作品核对当前文件与 MoviePilot 应有结果，找出整理失败和假成功。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "5.1.19"
+    plugin_version = "5.1.20"
     plugin_author = "MoviePilotMediaGovernor contributors"
     author_url = ""
     plugin_config_prefix = "mediagovernor_"
@@ -68,7 +68,7 @@ class MediaGovernor(_PluginBase):
 
     @staticmethod
     def get_render_mode() -> tuple[str, str]:
-        return "vue", "dist/v5.1.19/assets"
+        return "vue", "dist/v5.1.20/assets"
 
     def get_sidebar_nav(self) -> list[dict[str, Any]]:
         return []
@@ -92,6 +92,7 @@ class MediaGovernor(_PluginBase):
             {"path": "/objects/{object_id}/translate", "endpoint": self.api_source_translation, "methods": ["POST"], "auth": "bear", "summary": "手动翻译本作品原文件标题，保留原名", "response_model": GovernorResponse},
             {"path": "/identity/confirm", "endpoint": self.api_identity_confirm, "methods": ["POST"], "auth": "bear", "summary": "保存一次用户确认的作品身份", "response_model": GovernorResponse},
             {"path": "/identity/search", "endpoint": self.api_identity_search, "methods": ["POST"], "auth": "bear", "summary": "按用户输入回查作品数据库候选，不使用 AI", "response_model": GovernorResponse},
+            {"path": "/identity/details", "endpoint": self.api_identity_details, "methods": ["POST"], "auth": "bear", "summary": "查询已登记候选的公开作品资料", "response_model": GovernorResponse},
             {"path": "/identity/preview", "endpoint": self.api_identity_preview, "methods": ["POST"], "auth": "bear", "summary": "只读比较候选作品整理后的文件名，不保存选择", "response_model": GovernorResponse},
             {"path": "/repair/{object_id}", "endpoint": self.api_repair, "methods": ["POST"], "auth": "bear", "summary": "重新预览或执行单项官方重建", "response_model": GovernorResponse},
         ]
@@ -164,6 +165,19 @@ class MediaGovernor(_PluginBase):
             return GovernorResponse(success=True, data=data)
         except Exception as error:  # noqa: BLE001 - 用户搜索错误不改变已确认身份
             return GovernorResponse(success=False, message=str(error))
+
+    async def api_identity_details(self, request: Request) -> GovernorResponse:
+        if not self._enabled:
+            return GovernorResponse(success=False, message="媒体治理插件已停用。")
+        try:
+            body = await request.json()
+            if not isinstance(body, dict) or set(body) != {"object_id", "fingerprint", "candidate_key"} or not all(
+                    isinstance(value, str) and value.strip() for value in body.values()):
+                return GovernorResponse(success=False, message="请从当前作品的候选中选择。")
+            result = await asyncio.to_thread(self._service.candidate_details, **body)
+            return GovernorResponse(success=True, data=result)
+        except Exception:
+            return GovernorResponse(success=False, message="暂时查不到这条候选的详情，可以重新搜索或稍后重试。")
 
     async def api_identity_preview(self, request: Request) -> GovernorResponse:
         if not self._enabled:
