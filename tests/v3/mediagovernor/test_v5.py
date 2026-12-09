@@ -303,6 +303,30 @@ def test_async_llm_rejects_old_ungrounded_query_schema(monkeypatch):
         G.MoviePilotAdapter().ai_queries({"eligible": True, "fragments": [{"ref": "f0", "text": "A.mkv"}]})
 
 
+@pytest.mark.parametrize("fenced", [False, True])
+def test_query_quotes_are_locally_verified_even_in_json_fences(monkeypatch, fenced):
+    queries = {"queries": [{"ref": "f0", "quote": "Coast.Film"}]}
+    body = json.dumps(queries)
+    if fenced:
+        body = "```json\n" + body + "\n```"
+    calls = []
+    async def invoke(prompt):
+        calls.append(prompt)
+        return types.SimpleNamespace(content=body)
+    helper = types.SimpleNamespace(get_llm=lambda streaming=False, web_search_mode=None: types.SimpleNamespace(ainvoke=invoke),
+                                   extract_text_content=lambda content: content)
+    monkeypatch.setitem(sys.modules, "app.agent.llm.helper", types.SimpleNamespace(LLMHelper=helper))
+    packet = {"eligible": True, "fragments": [{"ref": "f0", "text": "[group].Coast.Film.1080p"}]}
+    answer = G.MoviePilotAdapter().ai_queries_batch([("one", packet)])
+    assert answer["one"] == ["Coast Film"]
+    assert answer.evidence == [{"query_fp": G.stable_id("Coast Film"), "spans": [{"ref": "f0", "start": 8, "end": 18}]}]
+    assert len(calls) == 1
+    queries["queries"][0]["quote"] = "Other Film"
+    body = json.dumps(queries)
+    with pytest.raises(ValueError, match="grounded"):
+        G.MoviePilotAdapter().ai_queries_batch([("one", packet)])
+
+
 def test_current_async_get_llm_contract_is_supported(monkeypatch):
     events = []
     class Model:
@@ -322,7 +346,7 @@ def test_current_async_get_llm_contract_is_supported(monkeypatch):
     helper = types.ModuleType("app.agent.llm.helper"); helper.LLMHelper = Helper
     monkeypatch.setitem(sys.modules, "app.agent.llm.helper", helper)
     assert G.MoviePilotAdapter().ai_queries({"eligible": True, "fragments": [{"ref": "f0", "text": "Film.mkv"}]}) == ["Film"]
-    assert events == [{"max_tokens": 512}, True]
+    assert events == [{"max_tokens": 96}, True]
 
 
 def test_golden_audit_cases_replay_through_v5_classifier(tmp_path):
@@ -407,6 +431,31 @@ def test_query_extraction_is_single_object_and_bounded(tmp_path):
     service._run(job, "full", None)
     assert batches == [1] * 8
     assert len(service.findings()["confirmations"]) == 9
+
+
+def test_shared_provider_rejection_defers_other_calls_for_this_job_only(tmp_path):
+    calls = []
+    class Denied(Exception):
+        status_code = 403
+    class Adapter(FakeAdapter):
+        def recognize(self, path): return {}
+        def ai_queries_batch(self, items):
+            calls.append(items[0][0])
+            if len(calls) == 1:
+                raise Denied()
+            return {key: [] for key, _ in items}
+        def search(self, query): return []
+    service = G.GovernorService(tmp_path, Adapter(), ai_enabled=True)
+    objects = [{"id": str(i), "label": str(i), "fingerprint": str(i), "root": {"path": f"/fixture/{i}"},
+                "entries": [{"path": f"/fixture/{i}.mkv", "type": "file"}], "complete": True} for i in range(2)]
+    service._discover = lambda job_id: G.Inventory(objects, [], [], [])
+    service._run(service.ledger.begin_job("full"), "full", None)
+    assert len(calls) == 1
+    receipts = [json.loads(row["payload_json"]) for row in service.ledger.query(
+        "SELECT payload_json FROM observations WHERE kind='query_extraction'")]
+    assert sorted(r["status"] for r in receipts) == ["permission_error", "provider_deferred"]
+    service._run(service.ledger.begin_job("full"), "full", None)
+    assert len(calls) == 3
 
 
 def test_first_batch_is_saved_before_second_ai_batch_starts(tmp_path):

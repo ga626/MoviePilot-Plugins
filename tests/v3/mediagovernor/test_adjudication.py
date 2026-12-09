@@ -323,7 +323,7 @@ def test_query_errors_stay_in_query_layer(error, kind):
     assert G.query_error_kind(error) == kind
 
 
-@pytest.mark.parametrize("code,kind", [(401, "authentication_error"), (403, "permission_error"), (429, "rate_limited"), (404, "endpoint_or_model_unavailable")])
+@pytest.mark.parametrize("code,kind", [(401, "authentication_error"), (402, "quota_exhausted"), (403, "permission_error"), (429, "rate_limited"), (404, "endpoint_or_model_unavailable")])
 def test_query_provider_errors_do_not_expose_response(code, kind):
     error = RuntimeError("private upstream body")
     error.status_code = code

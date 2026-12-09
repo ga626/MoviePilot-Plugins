@@ -16,8 +16,8 @@ const config = reactive({ enabled: false, ai_enabled: false, translate_enabled: 
     <section class="model-options" aria-labelledby="model-heading">
       <h3 id="model-heading">AI 助手</h3>
       <p>使用 MoviePilot 已配置的模型，无需为这个插件部署另一个助手。先在 <a href="#/setting?tab=system" target="_blank" rel="noopener">设定 → 系统 → 基础设置 ↗</a> 找到「启用智能助手」；展开后可以选择服务商和模型、配置授权，并用「测试调用」验证连接。</p>
-      <label><input v-model="config.translate_enabled" type="checkbox" /> 手动翻译原文件名</label>
-      <p>点作品里的「翻译」才会把短英文片名或集名发给模型；近期已有译注就直接复用。译文显示在原名旁边，不改文件名。每次最多 12 个不同标题，每小时最多 8 批。</p>
+      <label><input v-model="config.translate_enabled" type="checkbox" /> 查作品中文名时使用 AI 建议</label>
+      <p>点「查作品中文名」会先比对已有数据库候选。开启后，缺少匹配的作品可再向模型查询已知中文名。相同作品复用结果，每次最多查 12 部，每小时最多 8 次模型请求。</p>
       <label><input v-model="config.ai_enabled" type="checkbox" /> 检查时帮我提取搜索词</label>
       <p>仅当本地规则找不到可用搜索词时使用。每部作品最多发 3 段脱敏文件名，每轮检查最多 8 批；模型只提取关键词，仍由数据库找候选。</p>
       <p>两个开关默认关闭。调用可能消耗宿主模型额度，不发送目录或整份文件清单。AI 不选择作品，不决定文件去向。开关状态不代表已验证连接或余额。</p>
