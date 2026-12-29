@@ -94,3 +94,15 @@ test('naturally equivalent folder labels still keep their children together', ()
   const traversal=folderRows(tree,[]).flatMap(dir=>folderRows(tree,[dir.name]).map(f=>f.ref))
   assert.deepEqual(scopeFiles(files,[],'').map(f=>f.ref),traversal)
 })
+
+test('similar title is a comparison hint only for a current candidate, never an adopted name', () => {
+  const candidate = { title: '河畔音乐会', media_source: 'tmdb', media_id: '11', media_type: 'movie' }
+  const receipt = { status: 'no_translation', comparison_keys: { a: candidateKey(candidate) }, message: 'AI 没有把握' }
+  const result = nameReceipt(receipt, 'a', [candidate])
+  assert.equal(result.name, '')
+  assert.equal(result.done, false)
+  assert.equal(result.note, '同年候选《河畔音乐会》名称相近，请对照平台详情。')
+  assert.equal(nameReceipt(receipt, 'a', []).note, 'AI 没有把握')
+  const exact = nameReceipt({ catalog_names: { a: { title: '河畔音乐会', source: 'TMDB' } }, detail_name_refs: ['a'] }, 'a')
+  assert.equal(exact.source, 'TMDB · 平台名称吻合')
+})

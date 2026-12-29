@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from typing import Any
 
 from app.plugins import _PluginBase
@@ -27,7 +28,7 @@ class MediaGovernor(_PluginBase):
     plugin_name = "媒体治理"
     plugin_desc = "逐作品核对当前文件与 MoviePilot 应有结果，找出整理失败和假成功。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "5.1.21"
+    plugin_version = "5.1.22"
     plugin_author = "MoviePilotMediaGovernor contributors"
     author_url = ""
     plugin_config_prefix = "mediagovernor_"
@@ -68,7 +69,7 @@ class MediaGovernor(_PluginBase):
 
     @staticmethod
     def get_render_mode() -> tuple[str, str]:
-        return "vue", "dist/v5.1.21/assets"
+        return "vue", "dist/v5.1.22/assets"
 
     def get_sidebar_nav(self) -> list[dict[str, Any]]:
         return []
@@ -139,6 +140,11 @@ class MediaGovernor(_PluginBase):
                     or not isinstance(body.get("include_title", False), bool)):
                 return GovernorResponse(success=False, message="只能选择当前作品中已登记的文件。")
             data = await asyncio.to_thread(self._service.translate_source, object_id, body["fingerprint"], body["file_refs"], body.get("include_title", False))
+            try:
+                from app.sdk.logging import logger
+                logger.info("MediaGovernor 中文名查询 " + json.dumps(data["ai_receipt"], ensure_ascii=False))
+            except Exception:  # 日志不可用不能丢弃已经取得的查询结果。
+                pass
             return GovernorResponse(success=True, data=data)
         except Exception:  # 运行时及宿主错误不得包含私有参数或内部地址
             return GovernorResponse(success=False, message="无法读取中文译注，原文件名不受影响。")
