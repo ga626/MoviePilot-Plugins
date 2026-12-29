@@ -98,15 +98,16 @@ export function searchFeedback (result) {
 }
 
 
-export function nameReceipt (receipt, ref) {
+export function nameReceipt (receipt, ref, candidates = []) {
   const record = receipt?.catalog_names?.[ref]
   const suggestion = receipt?.translations?.[ref]
   let name = '', source = '', note = ''
   if (typeof record?.title === 'string' && record.title) {
     name = record.title
     source = record.source || '作品数据库'
+    if (receipt?.detail_name_refs?.includes(ref)) source += ' · 平台名称吻合'
   } else if (receipt?.unresolved_refs?.includes(ref)) {
-    note = '有候选缺少年份，暂时无法确定中文名。可稍后重试，或在上方查平台详情。'
+    note = '有候选的年份或名称还没查全，暂时无法确定中文名。可稍后重试，或在上方查平台详情。'
   } else if (receipt?.ambiguous_refs?.includes(ref)) {
     note = '有同名作品，请在上方比较年份和类型。'
   } else if (typeof suggestion === 'string' && suggestion) {
@@ -114,6 +115,12 @@ export function nameReceipt (receipt, ref) {
     source = 'AI 建议'
   } else {
     note = receipt?.message || '暂时没有找到中文名，可以用原名查数据库。'
+  }
+  const key = receipt?.comparison_keys?.[ref]
+  const similar = key && candidates.find(c => candidateKey(c) === key)
+  if (similar && !record && !receipt?.ambiguous_refs?.includes(ref) && !receipt?.unresolved_refs?.includes(ref)) {
+    const hint = `同年候选《${candidateTitle(similar)}》名称相近，请对照平台详情。`
+    note = ['no_translation', 'disabled'].includes(receipt.status) ? hint : hint + note
   }
   return { name, source, note, query: receipt?.search_terms?.[ref] || '',
     done: Boolean(name || receipt?.done_refs?.includes(ref) || receipt?.ambiguous_refs?.includes(ref)) }

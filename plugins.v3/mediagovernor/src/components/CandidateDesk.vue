@@ -100,7 +100,7 @@ async function translateHere () {
     const result = await props.apiPost(`plugin/MediaGovernor/objects/${encodeURIComponent(props.detail.id)}/translate`, {
       fingerprint: props.detail.fingerprint, file_refs: id === '@title' ? [] : [id], ...(id === '@title' ? { include_title: true } : {})
     })
-    if (seq === translationGeneration) nameResults.value[id] = nameReceipt(result, id)
+    if (seq === translationGeneration) nameResults.value[id] = nameReceipt(result, id, candidates.value)
   } catch {
     if (seq === translationGeneration) nameResults.value[id] = { note: '暂时查不到中文名，可以再试一次。' }
   } finally { if (seq === translationGeneration) translating.value = false }

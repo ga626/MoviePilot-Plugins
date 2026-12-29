@@ -26,8 +26,8 @@ from typing import Any
 from .adjudication import (REVISION, IdentityResolution, QueryResults, adjudicate_identity, associated, build_snapshot,
                            evaluate_candidate, extraction_packet, file_placement, physical_state, split_identity,
                            grounded_query_rows, validate_queries, query_error_kind)
-from .ai_response import read_json_object
-from .source_translation import MAX_REFS, SourceTranslator, source_work_title
+from .ai_response import read_json_object, token_usage
+from .source_translation import MAX_REFS, SourceTranslator, ai_receipt, source_work_title
 from .source_evidence import disc_layout, nfo_identity, task_member_paths
 from .registration import (EVENT_LIMIT, SCHEMA as REGISTRATION_SCHEMA, event_receipt, project_registrations,
                            source_ref, task_ref, attach_member_intents, bound_intent_basis)
@@ -574,10 +574,11 @@ def incomplete_name_candidates(works, candidates):
     return missing
 
 
-def catalog_work_names(works, candidates):
+def catalog_work_names(works, candidates, detail_matches=None):
     """Match the registered basename to a unique saved database record, solely for display."""
     labels = {"themoviedb": "TMDB", "douban": "豆瓣", "bangumi": "Bangumi", "imdb": "IMDb"}
     index = defaultdict(list)
+    extra = defaultdict(list)
     for candidate in candidates:
         if not isinstance(candidate, dict):
             continue
@@ -588,11 +589,14 @@ def catalog_work_names(works, candidates):
             continue
         for name in {title_key(value) for value in media_aliases(candidate)}:
             index[name].append((key, source, kind, candidate))
+        if detail_matches:
+            for ref in detail_matches.get(key, ()):
+                extra[ref].append((key, source, kind, candidate))
 
     found, ambiguous = {}, []
     for ref, work in works.items():
         matches = {}
-        for key, source, kind, row in index.get(title_key(work.title), []):
+        for key, source, kind, row in index.get(title_key(work.title), []) + extra[ref]:
             if work.is_series and kind != "tv":
                 continue
             year = catalog_year(row)
@@ -619,6 +623,43 @@ def catalog_work_names(works, candidates):
             elif len(titles) > 1:
                 ambiguous.append(ref)
     return found, ambiguous
+
+
+def name_detail_targets(works, candidates, missing):
+    """Only expand unmatched, dated titles. The existing missing-year check has priority."""
+    found, ambiguous = catalog_work_names(works, candidates)
+    answered = set(found).union(ambiguous, *(refs for _, refs in missing.values()))
+    targets = {}
+    for row in candidates:
+        key = identity_key(row)
+        kind = media_type_key(row.get("media_type"))
+        if key.partition(":")[0] not in {"themoviedb", "douban", "bangumi", "imdb"} or kind == "unknown":
+            continue
+        year = catalog_year(row)
+        refs = {ref for ref, work in works.items() if ref not in answered and work.model_term
+                and work.year and year == str(work.year) and (not work.is_series or kind == "tv")}
+        if refs:
+            targets.setdefault(key, (row, set()))[1].update(refs)
+    return targets
+
+
+def related_name(title, aliases):
+    """A shared phrase is a comparison hint only. Never feed it into identity matching."""
+    words = re.findall(r"[a-z0-9]+", title.casefold())
+    if len(words) < 3 or not all(word.isalpha() for word in words[:2]):
+        return False
+    for alias in aliases:
+        other = re.findall(r"[a-z0-9]+", alias.casefold())
+        if len(other) < 3 or words == other or words[:2] != other[:2] or words[-1] != other[-1]:
+            continue
+        # A shared prefix/suffix alone may describe unrelated sequels or editions.
+        shorter, longer = sorted((words, other), key=len)
+        if any(word.isdigit() and word not in shorter for word in longer):
+            continue
+        remaining = iter(longer)
+        if all(word in remaining for word in shorter):
+            return True
+    return False
 
 
 def source_identifier(root, files, media_type):
@@ -1718,8 +1759,7 @@ class MoviePilotAdapter:
                     if inspect.isawaitable(result):
                         await result
         response = asyncio.run(asyncio.wait_for(call(), timeout=AI_TIMEOUT_SECONDS))
-        usage = getattr(response, "usage_metadata", None) or {}
-        call_usage = {key: int(usage[key]) for key in ("input_tokens", "output_tokens", "total_tokens") if isinstance(usage, dict) and isinstance(usage.get(key), int)} or None
+        call_usage = token_usage(response)
         self.last_ai_usage = call_usage  # 仅旧调用方兼容；任务回执读取返回对象的usage。
         text = LLMHelper.extract_text_content(getattr(response, "content", response))
         rows = grounded_query_rows(read_json_object(text, max_chars=4096), packet)
@@ -3828,13 +3868,15 @@ class GovernorService:
     def _catalog_name_details(self, object_id, fingerprint_value, works, candidates):
         """Bounded public metadata reads; never save or confirm an object's identity."""
         missing = incomplete_name_candidates(works, candidates)
-        if not missing:
-            return candidates, set()
+        targets = name_detail_targets(works, candidates, missing)
+        if not missing and not targets:
+            return candidates, set(), {}, {}
         basis = stable_id(object_id, fingerprint_value, json_text(candidates, sort_keys=True))
         now = time.monotonic()
         details, queries = {}, []
         with self._lock:
-            for key, (choice, _) in sorted(missing.items()):
+            for key in [*sorted(missing), *sorted(targets.keys() - missing.keys())]:
+                choice = (missing.get(key) or targets[key])[0]
                 cached = self._name_detail_cache.get((basis, key))
                 if cached and now - cached[0] < NAME_DETAIL_CACHE_SECONDS:
                     details[key] = cached[1]
@@ -3842,28 +3884,54 @@ class GovernorService:
                     queries.append((key, choice))
         read = getattr(self.adapter, "media_info", None)
         if queries and callable(read):
-            responses = self._readonly_many(None, "补查候选年份", [(read, (choice,)) for _, choice in queries],
+            responses = self._readonly_many(None, "补查候选年份和名称", [(read, (choice,)) for _, choice in queries],
                                             timeout=NAME_DETAIL_TIMEOUT_SECONDS, concurrency=MAX_NAME_DETAILS)
-            for (key, _), response in zip(queries, responses):
+            for (key, choice), response in zip(queries, responses):
                 if isinstance(response, Exception):
                     continue
                 detail = public_identity(identity_from_media(response))
                 if identity_key(detail) != key or not catalog_year(detail):
                     continue
-                details[key] = catalog_year(detail)
+                aliases = media_aliases(detail)
+                if key not in missing and (catalog_year(choice) != catalog_year(detail) or not aliases):
+                    continue
+                details[key] = {"year": catalog_year(detail), "aliases": aliases}
                 with self._lock:
                     self._name_detail_cache[(basis, key)] = (time.monotonic(), details[key])
                     while len(self._name_detail_cache) > 128:
                         self._name_detail_cache.pop(next(iter(self._name_detail_cache)))
-        # Only fill the missing year. Missing detail names must not silently erase a competitor.
-        enriched = [{**row, "year": details[identity_key(row)]} if identity_key(row) in details else row
-                    for row in candidates]
+        # Keep saved names and years. A failed or skipped competitor cannot grant uniqueness.
+        enriched, incomplete, hints, matches = [], set(), defaultdict(set), defaultdict(set)
+        for row in candidates:
+            key = identity_key(row)
+            detail = details.get(key)
+            if detail and key in missing and not catalog_year(row):
+                row = {**row, "year": detail["year"]}
+            if key in targets:
+                refs = targets[key][1]
+                if not detail or not detail["aliases"] or detail["year"] != catalog_year(row):
+                    incomplete.update(refs)
+                else:
+                    aliases = detail["aliases"]
+                    # Limit extra names to this lookup, never add them to the saved identity.
+                    for ref in refs:
+                        work = works[ref]
+                        if any(title_key(work.title) == title_key(value) for value in aliases):
+                            matches[key].add(ref)
+                        elif related_name(work.title, aliases + media_aliases(row)):
+                            hints[ref].add(key)
+            enriched.append(row)
         unresolved = set().union(*(refs for _, refs in incomplete_name_candidates(works, enriched).values()))
-        return enriched, unresolved
+        # Do not present an apparent sole winner if a competing detail was unavailable.
+        expanded = set().union(*matches.values())
+        unresolved.update(incomplete & expanded)
+        comparisons = {ref: next(iter(keys)) for ref, keys in hints.items()
+                       if len(keys) == 1 and ref not in incomplete | expanded}
+        return enriched, unresolved, comparisons, matches
 
     def translate_source(self, object_id, fingerprint_value, refs, include_title=False):
         def result(status, message):
-            return {"status": status, "message": message, "translations": {}, "remaining": 0}
+            return {"status": status, "message": message, "translations": {}, "remaining": 0, "ai_receipt": ai_receipt()}
 
         if (not isinstance(fingerprint_value, str) or not fingerprint_value or not isinstance(refs, list)
                 or not isinstance(include_title, bool) or (not refs and not include_title) or len(refs) > MAX_REFS
@@ -3899,14 +3967,14 @@ class GovernorService:
             work = source_work_title(name, directory=directory)
             if work:
                 works[ref] = work
-        candidates, unresolved = self._catalog_name_details(object_id, fingerprint_value, works, candidates)
+        candidates, unresolved, comparisons, matches = self._catalog_name_details(object_id, fingerprint_value, works, candidates)
         # A public metadata wait must not spend model tokens against a superseded selection.
         if self.ledger.one("SELECT fingerprint, identity_json, candidates_json FROM identities WHERE object_id=?", (object_id,)) != saved:
             return result("stale", "候选作品已更新，请再查一次。")
         current = self.ledger.one("SELECT fingerprint,status FROM objects WHERE id=?", (object_id,))
         if not current or current["status"] == "REMOVED" or current["fingerprint"] != fingerprint_value:
             return result("stale", "原文件清单已更新，请重新打开作品。")
-        catalog, ambiguous = catalog_work_names(works, candidates)
+        catalog, ambiguous = catalog_work_names(works, candidates, matches)
         catalog = {ref: value for ref, value in catalog.items() if ref not in unresolved}
         ambiguous = [ref for ref in ambiguous if ref not in unresolved]
         pending = {ref: names[ref] for ref, work in works.items()
@@ -3916,7 +3984,7 @@ class GovernorService:
         elif pending:
             translated = result("disabled", "可用原名查数据库。需要 AI 建议时，在媒体治理设置中开启「查作品中文名」。")
         elif unresolved:
-            translated = result("incomplete", "有候选缺少年份，暂时无法确定中文名。可稍后重试，或在上方查平台详情。")
+            translated = result("incomplete", "有候选的年份或名称还没查全，暂时无法确定中文名。可稍后重试，或在上方查平台详情。")
         elif ambiguous:
             translated = result("ambiguous", "有同名候选，请在上方比较作品的年份和类型。")
         elif catalog:
@@ -3924,13 +3992,19 @@ class GovernorService:
         else:
             translated = result("no_titles", "缺少可核对的作品名，可以在上方输入关键词查数据库。")
         translated.update(catalog_names=catalog, ambiguous_refs=ambiguous, unresolved_refs=sorted(unresolved),
+                          detail_name_refs=sorted(set().union(*matches.values()) & catalog.keys()), comparison_keys=comparisons,
                           search_terms={ref: work.title for ref, work in works.items()},
                           done_refs=sorted((set(names) - pending.keys() - unresolved) | translated["translations"].keys()))
+
+        def stale(message):
+            # A stale title must be discarded even though the invocation already happened.
+            return {**result("stale", message), "ai_receipt": translated["ai_receipt"]}
+
         if self.ledger.one("SELECT fingerprint, identity_json, candidates_json FROM identities WHERE object_id=?", (object_id,)) != saved:
-            return result("stale", "候选作品已更新，请再查一次。")
+            return stale("候选作品已更新，请再查一次。")
         current = self.ledger.one("SELECT fingerprint,status FROM objects WHERE id=?", (object_id,))
         if not current or current["status"] == "REMOVED" or current["fingerprint"] != fingerprint_value:
-            return result("stale", "原文件清单已更新，请重新打开作品。")
+            return stale("原文件清单已更新，请重新打开作品。")
         return translated
 
     def _disc_probe_snapshot(self, object_id: str) -> tuple:
